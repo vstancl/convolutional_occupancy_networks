@@ -47,6 +47,17 @@ bottleneck) if M >= 0.031 AND ordinary recall >= 0.291 AND decoded/GT in band; N
 not explain it) if M < 0.01; otherwise UNDECIDED; the margins to each threshold are printed. The K2-3 and K2-4 reports
 are one code path (``STEPS``); only the run, the references, the rule and the header differ.
 
+With ``--k2-5 ROOT`` (H5-K2-5) the same report is written for the run K2_5_points_strong_p128 of ``ROOT``
+(points_strong with 128^2 encoder planes, set as in K2-4; default ``h5/results/k2_5``), next to the reference rows
+K2_4_points_mix_a_p128, K2_3_points_mix_a, points_strong and hits_8 of the ``--root`` roots (give the K1-1, K2-3 and
+K2-4 roots). Same columns and per-bin tables, plus a 2x2 table at the last checkpoints: plane resolution 64 / 128 by
+target points_strong / points_mix_a, cells ordinary recall / M. Rule (fixed on 29. 11. 2026, at the last
+``--new-its``; K2_5_points_strong_p128 and K2_4_points_mix_a_p128 must both be in band, otherwise NOT EVALUABLE):
+SURFACE: K2-5 ordinary recall >= 0.386 -> the surface gain of K2-4 is the resolution, <= 0.311 -> the surface gain
+needs the mixture, otherwise UNDECIDED; THIN: M(K2-4) / M(K2-5) >= 1.5 -> the mixture adds at 128, <= 1.1 -> the
+mixture does not add at 128, otherwise UNDECIDED. Values, thresholds and margins are printed. A second check line
+compares the K2-4 rows read here with ``--check-k2-4`` (h5/results/k2_4/report.json).
+
 A separate section "Cost (not evaluated yet)" names the hits variant (hits_8 or hits_8_plane) that would carry the cost
 criterion of the SPEC (the same accuracy as the point decoder, at least ``COST_SPEED_NEED`` times faster), from the
 speed ratios measured in the pilot (``PILOT_SPEED``). The cost criterion itself is not computed.
@@ -340,16 +351,22 @@ K2_3_CHECK = {"ord": 0.291, "M": 0.003}  # points_strong at 120000 in h5/results
 K2_4_RUN = "K2_4_points_mix_a_p128"
 K2_4_REFS: tuple[str, ...] = (K2_3_RUN, "points_strong", "hits_8")
 K2_4_RULE = {"ord": 0.291, "M": 0.031, "M_low": 0.01}  # fixed on 28. 11. 2026
+K2_5_RUN = "K2_5_points_strong_p128"
+K2_5_REFS: tuple[str, ...] = (K2_4_RUN, K2_3_RUN, "points_strong", "hits_8")
+K2_5_RULE = {"ord_hi": 0.386, "ord_lo": 0.311, "ratio_hi": 1.5, "ratio_lo": 1.1}  # fixed on 29. 11. 2026
+# the 2x2 table of K2-5: (plane resolution, target) -> row label
+K2_5_GRID: dict[tuple[int, str], str] = {(64, "points_strong"): "points_strong", (64, "points_mix_a"): K2_3_RUN,
+                                         (128, "points_strong"): K2_5_RUN, (128, "points_mix_a"): K2_4_RUN}
 
 
-def _rule_k2_3(row: dict) -> dict:
+def _rule_k2_3(row: dict, refs: dict | None = None) -> dict:
     """CONTINUE if ordinary recall >= 0.271 AND M >= 0.031 AND in band, else STOP."""
     m_ord, m_m = row["ord_recall"][DK] - K2_3_RULE["ord"], row["M"] - K2_3_RULE["M"]
     ok = m_ord >= 0 and m_m >= 0 and row["in_band"]
     return {"decision": "CONTINUE" if ok else "STOP", "thresholds": K2_3_RULE, "margin_ord": m_ord, "margin_M": m_m}
 
 
-def _rule_k2_4(row: dict) -> dict:
+def _rule_k2_4(row: dict, refs: dict | None = None) -> dict:
     """CONFIRMED if M >= 0.031 AND ordinary recall >= 0.291 AND in band; NOT EXPLAINED if M < 0.01; else UNDECIDED."""
     m_ord, m_m, m_low = (row["ord_recall"][DK] - K2_4_RULE["ord"], row["M"] - K2_4_RULE["M"],
                          row["M"] - K2_4_RULE["M_low"])
@@ -361,6 +378,53 @@ def _rule_k2_4(row: dict) -> dict:
         decision = "UNDECIDED"
     return {"decision": decision, "thresholds": K2_4_RULE, "margin_ord": m_ord, "margin_M": m_m,
             "margin_M_low": m_low}
+
+
+def _three_way(value: float, hi: float, lo: float, yes: str, no: str) -> str:
+    """``yes`` if value >= hi, ``no`` if value <= lo (both inclusive), else UNDECIDED."""
+    return yes if value >= hi else no if value <= lo else "UNDECIDED"
+
+
+def _rule_k2_5(row: dict, refs: dict | None = None) -> dict:
+    """SURFACE from the K2-5 ordinary recall, THIN from M(K2-4) / M(K2-5); both rows must be in band."""
+    t = K2_5_RULE
+    k24 = (refs or {}).get(K2_4_RUN)
+    if k24 is None:
+        return {"decision": "not evaluable", "reason": f"{K2_4_RUN} at the last reference checkpoint not evaluated",
+                "thresholds": t}
+    ord_r, m5, m4 = row["ord_recall"][DK], row["M"], k24["M"]
+    ratio = m4 / m5 if m5 > 0 else (math.inf if m4 > 0 else math.nan)
+    band = bool(row["in_band"] and k24["in_band"])
+    if band:
+        surface = _three_way(ord_r, t["ord_hi"], t["ord_lo"], "surface gain of K2-4 is the resolution",
+                             "surface gain needs the mixture")
+        thin = _three_way(ratio, t["ratio_hi"], t["ratio_lo"], "the mixture adds at 128",
+                          "the mixture does not add at 128") if ratio == ratio else "UNDECIDED"
+    else:
+        surface = thin = "NOT EVALUABLE (not both in band)"
+    return {"decision": f"SURFACE: {surface}; THIN: {thin}", "surface": surface, "thin": thin, "thresholds": t,
+            "both_in_band": band, "k2_4_in_band": bool(k24["in_band"]), "k2_4_dec_gt_ratio": k24["dec_gt_ratio"],
+            "k2_4_ord_recall": k24["ord_recall"][DK], "k2_4_M": m4, "M_ratio": ratio,
+            "margin_ord_hi": ord_r - t["ord_hi"], "margin_ord_lo": ord_r - t["ord_lo"],
+            "margin_ratio_hi": ratio - t["ratio_hi"], "margin_ratio_lo": ratio - t["ratio_lo"]}
+
+
+def _rule_md_k2_5(r: dict) -> list[str]:
+    t = r["thresholds"]
+    k24_band = f"{_f(r['k2_4_dec_gt_ratio'], 4)} ({'in band' if r['k2_4_in_band'] else 'out of band'})"
+    return [f"**SURFACE: {r['surface']}**: {K2_5_RUN} ordinary recall {_f(r['ord_recall'], 4)} (thresholds >= "
+            f"{t['ord_hi']} / <= {t['ord_lo']}, margins {r['margin_ord_hi']:+.4f} / {r['margin_ord_lo']:+.4f}).", "",
+            f"**THIN: {r['thin']}**: M({K2_4_RUN}) / M({K2_5_RUN}) = {_f(r['k2_4_M'], 4)} / {_f(r['M'], 4)} = "
+            f"{_f(r['M_ratio'], 3)} (thresholds >= {t['ratio_hi']} / <= {t['ratio_lo']}, margins "
+            f"{r['margin_ratio_hi']:+.3f} / {r['margin_ratio_lo']:+.3f}).", "",
+            f"Band: {K2_5_RUN} decoded/GT {_f(r['dec_gt_ratio'], 4)} ({'in band' if r['in_band'] else 'out of band'}, "
+            f"margin to the nearer band edge {r['margin_band']:+.4f}); {K2_4_RUN} decoded/GT {k24_band}.", ""]
+
+
+def _summary_k2_5(r: dict) -> str:
+    return (f" (ordinary {r['ord_recall']:.4f}: margins {r['margin_ord_hi']:+.4f} / {r['margin_ord_lo']:+.4f}; "
+            f"M ratio {r['M_ratio']:.3f}: margins {r['margin_ratio_hi']:+.3f} / {r['margin_ratio_lo']:+.3f}; "
+            f"both in band {r['both_in_band']})")
 
 
 # One entry per report of this family; k2_3_build / k2_3_markdown take the step name.
@@ -377,6 +441,18 @@ STEPS: dict[str, dict] = {
              "rule_text": "CONFIRMED (plane resolution is a bottleneck) if M >= 0.031 AND ordinary recall >= 0.291 AND "
                           "decoded/GT in band; NOT EXPLAINED (plane resolution does not explain it) if M < 0.01; "
                           "otherwise UNDECIDED."},
+    "k2_5": {"name": "K2-5", "run": K2_5_RUN, "refs": K2_5_REFS, "rule": _rule_k2_5, "rule_date": "29. 11. 2026",
+             "title": "# H5-K2-5 report: points_strong with 128x128 encoder planes",
+             "intro": "identical to the K1-1 points_strong run except the encoder plane resolution, 128 instead of 64, "
+                      "set exactly as in K2_4_points_mix_a_p128 (same key, U-Net depth 4); it differs from "
+                      "K2_4_points_mix_a_p128 only in the target. It separates the effect of the plane resolution from "
+                      "that of the mixture sampler in K2-4",
+             "rule_text": "Both K2_5_points_strong_p128 and K2_4_points_mix_a_p128 must be in band (decoded/GT), "
+                          "otherwise NOT EVALUABLE. SURFACE: K2_5 ordinary recall >= 0.386 -> \"surface gain of K2-4 "
+                          "is the resolution\"; <= 0.311 -> \"surface gain needs the mixture\"; otherwise UNDECIDED. "
+                          "THIN: M(K2_4_points_mix_a_p128) / M(K2_5_points_strong_p128) >= 1.5 -> \"the mixture adds "
+                          "at 128\"; <= 1.1 -> \"the mixture does not add at 128\"; otherwise UNDECIDED.",
+             "rule_md": _rule_md_k2_5, "summary": _summary_k2_5, "grid_2x2": K2_5_GRID, "check_run": K2_4_RUN},
 }
 
 
@@ -387,8 +463,12 @@ def weighted_thin(row: dict) -> float:
     return sum(b["recall"][DK] * b["n"] for b in bins if b["n"]) / n if n else float("nan")
 
 
+def _row_json(row: dict) -> str:
+    return json.dumps(row, sort_keys=True, default=float)
+
+
 def k2_3_build(ref_roots: list[Path], ref_its: list[int], new_root: Path, new_its: list[int],
-               check_report: Path, step: str = "k2_3") -> dict:
+               check_report: Path, step: str = "k2_3", check_run_report: Path | None = None) -> dict:
     spec = STEPS[step]
     run = spec["run"]
     refs = build(ref_roots, ref_its)
@@ -402,7 +482,8 @@ def k2_3_build(ref_roots: list[Path], ref_its: list[int], new_root: Path, new_it
     if final_new is None:
         rule = {"decision": "not evaluable", "reason": f"{run} it {new_its[-1]} not evaluated"}
     else:
-        rule = {**spec["rule"](final_new), "iteration": new_its[-1],
+        last_refs = {lab: _row(rows[lab], ref_its[-1]) for lab in spec["refs"]}
+        rule = {**spec["rule"](final_new, last_refs), "iteration": new_its[-1],
                 "ord_recall": final_new["ord_recall"][DK], "M": final_new["M"],
                 "dec_gt_ratio": final_new["dec_gt_ratio"], "in_band": final_new["in_band"],
                 "margin_band": min(final_new["dec_gt_ratio"] - RATIO_BAND[0], RATIO_BAND[1] - final_new["dec_gt_ratio"])}
@@ -417,13 +498,28 @@ def k2_3_build(ref_roots: list[Path], ref_its: list[int], new_root: Path, new_it
         rounded = round(ps["ord_recall"][DK], 3) == K2_3_CHECK["ord"] and round(ps["M"], 3) == K2_3_CHECK["M"]
         check.update({"ord_recall": ps["ord_recall"][DK], "M": ps["M"], "equal_to_report": same,
                       "rounded_as_stated": rounded, "status": "ok" if same and rounded else "MISMATCH"})
+    out = {}
+    if spec.get("check_run"):  # the rows of an earlier step's run, read here, against that step's report
+        cr = spec["check_run"]
+        out["check_run"] = c2 = {"run": cr, "report": str(check_run_report)}
+        rep_rows = json.loads(check_run_report.read_text(encoding="utf-8"))["rows"].get(cr, []) \
+            if check_run_report is not None and check_run_report.exists() else None
+        if rep_rows is None:
+            c2["status"] = "report not found"
+        else:
+            here = {r["iteration"]: r for r in rows[cr]}
+            there = {r["iteration"]: r for r in rep_rows}
+            its_checked = [it for it in ref_its if it in here]
+            same = bool(its_checked) and all(it in there and _row_json(here[it]) == _row_json(there[it])
+                                             for it in its_checked)
+            c2.update({"iterations": its_checked, "equal_to_report": same, "status": "ok" if same else "MISMATCH"})
     return {"step": step, "run": run, "new_root": str(new_root), "new_its": new_its,
             "ref_roots": [str(r) for r in ref_roots],
             "ref_its": ref_its, "ratio_band": list(RATIO_BAND),
             "evaluation": sorted({(e["split"], e["n_shapes"]) for e in refs["evaluation"] + new["evaluation"]}),
             "missing": [m for m in new["missing"] if m.startswith(run)]
             + [m for m in refs["missing"] if m.rsplit("_it", 1)[0] in {x.removesuffix(GRID_SUFFIX) for x in spec["refs"]}],
-            "rows": rows, "rule": rule, "check": check}
+            "rows": rows, "rule": rule, "check": check, **out}
 
 
 def k2_3_markdown(doc: dict) -> str:
@@ -447,6 +543,8 @@ def k2_3_markdown(doc: dict) -> str:
         L += [spec["rule_text"], ""]
     if r["decision"] == "not evaluable":
         L += [f"**not evaluable**: {r['reason']}.", ""]
+    elif spec.get("rule_md"):
+        L += spec["rule_md"](r)
     else:
         t = r["thresholds"]
         low = (f", M against the lower threshold {t['M_low']}: margin {r['margin_M_low']:+.4f}"
@@ -462,6 +560,23 @@ def k2_3_markdown(doc: dict) -> str:
               f"{'yes' if c['rounded_as_stated'] else '**no**'}.", ""]
     else:
         L += [f"Check: {c['status']}.", ""]
+    if "check_run" in doc:
+        c2 = doc["check_run"]
+        its_txt = ", ".join(map(str, c2.get("iterations", []))) or "none"
+        L += [f"Check: {c2['run']} rows read here (checkpoints {its_txt}) equal to {c2['report']}: "
+              + ({"ok": "yes", "MISMATCH": "**no**"}.get(c2["status"], f"**{c2['status']}**")) + ".", ""]
+    if spec.get("grid_2x2"):
+        g = spec["grid_2x2"]
+        res = sorted({k[0] for k in g})
+        tgts = list(dict.fromkeys(k[1] for k in g))
+
+        def cell(lab: str) -> str:
+            x = _row(doc["rows"].get(lab, []), doc["new_its"][-1] if lab == run else doc["ref_its"][-1])
+            return "n/a" if x is None else f"{_f(x['ord_recall'][DK])} / {_f(x['M'])} ({lab})"
+        L += [f"## Plane resolution x target at the last checkpoint ({doc['new_its'][-1]}): ordinary recall 0.002 / M",
+              "", "| plane resolution | " + " | ".join(tgts) + " |", "|---|" + "---|" * len(tgts)]
+        L += [f"| {n} | " + " | ".join(cell(g[(n, t)]) for t in tgts) + " |" for n in res]
+        L.append("")
     L += ["## Per checkpoint", "",
           "| run | iteration | setting | ordinary recall 0.002 | weighted thin recall L/h < 1 | M | precision | "
           "decoded/GT | in band | F1 | ordinary median |", "|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -496,25 +611,32 @@ def main(argv: list[str] | None = None) -> int:
                    help="H5-K2-3: the root of K2_3_points_mix_a; --root are then the reference roots")
     p.add_argument("--k2-4", dest="k2_4", type=Path, default=None,
                    help="H5-K2-4: the root of K2_4_points_mix_a_p128; --root are the reference roots (K1-1, K1-4, K2-3)")
+    p.add_argument("--k2-5", dest="k2_5", type=Path, default=None,
+                   help="H5-K2-5: the root of K2_5_points_strong_p128; --root are the reference roots (K1-1, K2-3, K2-4)")
     p.add_argument("--new-its", type=_its, default=None,
-                   help="--k2-3 / --k2-4: checkpoints of the new run (default --its)")
+                   help="--k2-3 / --k2-4 / --k2-5: checkpoints of the new run (default --its)")
     p.add_argument("--check-report", type=Path, default=H5_DIR / "results" / "k1" / "report.json")
+    p.add_argument("--check-k2-4", type=Path, default=H5_DIR / "results" / "k2_4" / "report.json",
+                   help="--k2-5: the K2-4 report the K2-4 rows read here are compared with")
     args = p.parse_args(argv)
-    if args.k2_3 is not None and args.k2_4 is not None:
-        p.error("give --k2-3 or --k2-4, not both")
-    if args.k2_3 is not None or args.k2_4 is not None:
-        step = "k2_3" if args.k2_3 is not None else "k2_4"
-        new_root = args.k2_3 if step == "k2_3" else args.k2_4
+    given = {s: r for s, r in (("k2_3", args.k2_3), ("k2_4", args.k2_4), ("k2_5", args.k2_5)) if r is not None}
+    if len(given) > 1:
+        p.error("give only one of --k2-3, --k2-4, --k2-5")
+    if given:
+        (step, new_root), = given.items()
         out = args.out or H5_DIR / "results" / step
-        doc = k2_3_build(args.root, args.its, new_root, args.new_its or args.its, args.check_report, step)
+        doc = k2_3_build(args.root, args.its, new_root, args.new_its or args.its, args.check_report, step,
+                         args.check_k2_4)
         out.mkdir(parents=True, exist_ok=True)
         (out / "report.json").write_text(json.dumps(doc, indent=1, default=float), encoding="utf-8")
         (out / "report.md").write_text(k2_3_markdown(doc), encoding="utf-8")
         r = doc["rule"]
-        extra = "" if r["decision"] == "not evaluable" else (
+        spec = STEPS[step]
+        extra = "" if r["decision"] == "not evaluable" else spec["summary"](r) if spec.get("summary") else (
             f" (ordinary {r['margin_ord']:+.4f}, M {r['margin_M']:+.4f}"
             + (f", M low {r['margin_M_low']:+.4f}" if "margin_M_low" in r else "") + f", in band {r['in_band']})")
-        print(f"{STEPS[step]['name']} report: rule {r['decision']}{extra}; check {doc['check']['status']}; "
+        c2 = f"; check {doc['check_run']['run']} {doc['check_run']['status']}" if "check_run" in doc else ""
+        print(f"{spec['name']} report: rule {r['decision']}{extra}; check {doc['check']['status']}{c2}; "
               f"missing {len(doc['missing'])} -> {out}")
         return 0
     args.out = args.out or H5_DIR / "results" / "k1"

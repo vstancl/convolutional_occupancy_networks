@@ -7,7 +7,10 @@ a. ``model: {plane_resolution: 128}`` builds 128^2 planes; the default is 64; un
 b. ``load_trained`` rebuilds a checkpoint with its own model config, from ``model_cfg`` in the checkpoint or from the
    ``config.json`` next to it, and gives the same logits as the trained model; a checkpoint without either is 64;
 c. the resolved config of points_mix_a_p128 differs from the one of points_mix_a in ``model`` only;
-d. the K2-4 rule at its thresholds (CONFIRMED / NOT EXPLAINED / UNDECIDED, the band condition) and the margins.
+d. the K2-4 rule at its thresholds (CONFIRMED / NOT EXPLAINED / UNDECIDED, the band condition) and the margins;
+e. (H5-K2-5) points_strong_p128 differs from points_strong in ``model`` only and from points_mix_a_p128 in ``target``
+   only;
+f. the K2-5 rule (SURFACE and THIN at their inclusive thresholds, both rows in band, M(K2-5) = 0) and the margins.
 """
 
 from __future__ import annotations
@@ -120,3 +123,44 @@ def test_d_k2_4_rule():
     k23 = STEPS["k2_3"]["rule"]
     assert k23(row(0.271, 0.031))["decision"] == "CONTINUE"
     assert k23(row(0.2825, 0.0047))["decision"] == "STOP"
+
+
+def test_e_k2_5_config_differs_in_model_only():
+    a = load_config(CONFIG_DIR / "points_strong.yaml", {"out_dir": "/x"})
+    b = load_config(CONFIG_DIR / "points_strong_p128.yaml", {"out_dir": "/x"})
+    diff = {k for k in set(a) | set(b) if a.get(k) != b.get(k)}
+    assert diff == {"model"}
+    assert a["model"] is None and b["model"] == {"plane_resolution": 128}
+    m = load_config(CONFIG_DIR / "points_mix_a_p128.yaml", {"out_dir": "/x"})
+    assert {k for k in set(b) | set(m) if b.get(k) != m.get(k)} == {"target"}
+
+
+def test_f_k2_5_rule():
+    from k1_1_report import K2_4_RUN, K2_5_RULE, STEPS
+    from q0_report import DK
+
+    rule = STEPS["k2_5"]["rule"]
+
+    def row(ord_r, m, band=True):
+        return {"ord_recall": {DK: ord_r}, "M": m, "in_band": band, "dec_gt_ratio": 1.0}
+
+    def dec(ord_r, m5, m4, band5=True, band4=True):
+        r = rule(row(ord_r, m5, band5), {K2_4_RUN: row(0.406, m4, band4)})
+        return r["surface"], r["thin"]
+
+    assert K2_5_RULE == {"ord_hi": 0.386, "ord_lo": 0.311, "ratio_hi": 1.5, "ratio_lo": 1.1}
+    res, mix = "surface gain of K2-4 is the resolution", "surface gain needs the mixture"
+    adds, no = "the mixture adds at 128", "the mixture does not add at 128"
+    assert dec(0.386, 0.01, 0.015) == (res, adds)  # thresholds inclusive
+    assert dec(0.311, 0.01, 0.011) == (mix, no)
+    assert dec(0.3859, 0.01, 0.0149) == ("UNDECIDED", "UNDECIDED")
+    assert dec(0.3111, 0.01, 0.0111) == ("UNDECIDED", "UNDECIDED")
+    assert dec(0.30, 0.0, 0.01) == (mix, adds)  # M(K2-5) = 0: ratio inf
+    assert dec(0.30, 0.0, 0.0) == (mix, "UNDECIDED")  # 0 / 0
+    assert dec(0.40, 0.01, 0.02, band5=False)[0].startswith("NOT EVALUABLE")
+    assert dec(0.40, 0.01, 0.02, band4=False)[1].startswith("NOT EVALUABLE")
+    r = rule(row(0.35, 0.008), {K2_4_RUN: row(0.406, 0.0108)})
+    assert r["M_ratio"] == pytest.approx(1.35)
+    assert r["margin_ord_hi"] == pytest.approx(-0.036) and r["margin_ord_lo"] == pytest.approx(0.039)
+    assert r["margin_ratio_hi"] == pytest.approx(-0.15) and r["margin_ratio_lo"] == pytest.approx(0.25)
+    assert rule(row(0.4, 0.01), {})["decision"] == "not evaluable"

@@ -1,0 +1,8 @@
+# points_strong_p128: H5-K2-5. points_strong (K1-1) with encoder planes of 128^2 instead of 64^2; nothing else differs.
+# The plane resolution is set exactly as in points_mix_a_p128 (K2-4): the U-Net depth (4) and all other encoder and
+# decoder settings stay as they are. Together with K2-4 this separates the effect of the plane resolution from the
+# effect of the mixture sampler.
+target: points_strong
+model:
+  plane_resolution: 128
+out_dir: ~/PhD/data/csgbox/h5_runs/points_strong_p128
