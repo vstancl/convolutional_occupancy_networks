@@ -1,0 +1,5 @@
+# occfrac_128: H5-4 training run (see default.yaml for the shared keys)
+target: occfrac_128
+model:
+  plane_resolution: 128
+out_dir: ~/PhD/data/csgbox/h5_runs/occfrac_128_p128
