@@ -255,7 +255,8 @@ def _encoder(plane_resolution: int = PLANE_RES) -> LocalPoolPointnet:
 class H5RayModel(nn.Module):
     """Encoder, trunk (absent for ``hits_8_plane``) and head for one target.
 
-    ``cfg`` may override ``hidden`` (trunk width) and ``dilations``; the default is the config.
+    ``cfg`` may override ``hidden`` (trunk width), ``dilations`` and ``plane_resolution`` (H5-K1-128); the default
+    is the config. Unknown keys are errors, as for ``PointModel``.
     """
 
     def __init__(self, target: str, cfg: dict | None = None):
@@ -263,9 +264,13 @@ class H5RayModel(nn.Module):
         if target not in TARGET_KIND:
             raise ValueError(f"target must be one of {sorted(TARGET_KIND)}, got {target!r}")
         cfg = dict(cfg or {})
+        unknown = set(cfg) - set(RAY_MODEL_KEYS)
+        if unknown:
+            raise ValueError(f"unknown model keys for a ray target: {sorted(unknown)} (allowed {RAY_MODEL_KEYS})")
         self.target = target
         self.kind, self.K = TARGET_KIND[target]
-        self.encoder = _encoder()
+        self.plane_resolution = int(cfg.get("plane_resolution", PLANE_RES))
+        self.encoder = _encoder(self.plane_resolution)
         if self.kind == "plane":
             self.trunk = None
             self.head = PlaneHitsHead(c_dim=ENC_C_DIM, K=self.K)
@@ -306,6 +311,7 @@ def n_params(module: nn.Module | None) -> int:
 # ---------------------------------------------------------------------------------------------------
 
 POINT_MODEL_KEYS: tuple[str, ...] = ("plane_resolution",)  # the ``model`` config keys of PointModel (H5-K2-4)
+RAY_MODEL_KEYS: tuple[str, ...] = ("plane_resolution", "hidden", "dilations")  # ``model`` keys of H5RayModel (H5-K1-128)
 POINT_HIDDEN: int = 32  # shapenet_3plane.yaml decoder_kwargs.hidden_size; n_blocks is LocalDecoder's default (5)
 
 
