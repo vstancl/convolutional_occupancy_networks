@@ -242,12 +242,9 @@ def figure(data: dict, ceil: dict, final: int, out_dir: Path) -> list[Path]:
                     continue
                 ax.bar(x, m[key], 0.36, color=colour, alpha=0.45 if res == 64 else 1.0)
                 ax.text(x, m[key] + 0.012, f"{m[key]:.3f}", ha="center", va="bottom", fontsize=9)
-            if key == "M":
+            if key == "M":  # no ordinary-recall ceiling is on file, so that panel has no ceiling labels
                 ax.text(gi, 1.04, f"ceiling {ceil[dec]['M']:.3f}", ha="center", va="bottom", fontsize=8.5,
                         color="#333333", style="italic")
-            else:
-                ax.text(gi, 1.04, "ceiling: none on file", ha="center", va="bottom", fontsize=8.5, color="#333333",
-                        style="italic")
         ax.set_xticks(range(len(decs)), [DESCRIPTION[d] for d in decs])
         ax.set_ylim(0, 1.12)
         ax.set_ylabel(ylabel)
