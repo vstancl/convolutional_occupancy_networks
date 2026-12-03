@@ -44,6 +44,7 @@ import matplotlib  # noqa: E402
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
+from matplotlib.ticker import FuncFormatter  # noqa: E402
 
 import fig_style  # noqa: E402
 import k1_1_report as K1  # noqa: E402
@@ -226,37 +227,64 @@ def report_md(doc: dict, data: dict, its: list[int]) -> str:
     return "\n".join(L)
 
 
-def figure(data: dict, ceil: dict, final: int, out_dir: Path) -> list[Path]:
+LABELS: dict[str, dict[str, str]] = {
+    "en": {"ord_title": "Ordinary surfaces: hits found", "m_title": "Thin walls & gaps: both ends found",
+           "ord_y": "ordinary recall at 0.002", "m_y": "M: walls+gaps with L/h < 1 at 0.002",
+           "p64": "64^2 planes", "p128": "128^2 planes", "ceiling": "ceiling {}", "missing": "missing",
+           "caption": "hit within 1/4 voxel; 200 val shapes; 1 run per setting",
+           "groups": {"hits_8": "dexels\n(hits_8)", "occfrac_128": "voxels\n(occfrac_128)",
+                      "points_strong": "points\n(points_strong)"}},
+    "cs": {"ord_title": "Běžné povrchy: nalezené zásahy", "m_title": "Tenké stěny a mezery: nalezeny oba konce",
+           "ord_y": "běžný recall při 0,002", "m_y": "M: stěny+mezery s L/h < 1 při 0,002",
+           "p64": "roviny 64²", "p128": "roviny 128²", "ceiling": "strop {}", "missing": "chybí",
+           "caption": "zásah do ¼ voxelu; 200 val tvarů; 1 běh na nastavení",
+           "groups": {"hits_8": "dexely\n(hits_8)", "occfrac_128": "voxely\n(occfrac_128)",
+                      "points_strong": "body\n(points_strong)"}},
+}
+
+
+def _num(x: float, digits: int, lang: str) -> str:
+    text = f"{x:.{digits}f}"
+    return text.replace(".", ",") if lang == "cs" else text
+
+
+def figure(data: dict, ceil: dict, final: int, out_dir: Path, lang: str = "en") -> list[Path]:
+    """Two panels: ordinary recall (own scale 0 to 1.12) and M (own scale 0 to 0.05); ceilings of M as text labels inside
+    the M frame above each group. ``lang`` "en" writes ``compare_64_128``, "cs" writes ``compare_64_128_cs``."""
+    L = LABELS[lang]
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 5.2))
-    panels = (("ord_recall", "Ordinary surfaces: hits found", "ordinary recall at 0.002", ""),
-              ("M", "Thin walls & gaps: both ends found", "M: walls+gaps with L/h < 1 at 0.002", "gate B"))
+    # each panel has its own y-scale: M is small (0 to 0.05); its ceilings (up to 0.99) are text labels above the frame
+    panels = (("ord_recall", L["ord_title"], L["ord_y"], 1.12),
+              ("M", L["m_title"], L["m_y"], 0.05))
     decs = list(DESCRIPTION)
-    for ax, (key, title, ylabel, _) in zip(axes, panels):
+    for ax, (key, title, ylabel, top) in zip(axes, panels):
         for gi, dec in enumerate(decs):
             for bi, res in enumerate((64, 128)):
                 x = gi + (bi - 0.5) * 0.38
                 m = data[(dec, res)]["rows"].get(final)
                 colour = fig_style.COLOURS[dec]
                 if m is None:
-                    ax.text(x, 0.01, "missing", rotation=90, ha="center", va="bottom", fontsize=8, color="#666666")
+                    ax.text(x, 0.01, L["missing"], rotation=90, ha="center", va="bottom", fontsize=8, color="#666666")
                     continue
                 ax.bar(x, m[key], 0.36, color=colour, alpha=0.45 if res == 64 else 1.0)
-                ax.text(x, m[key] + 0.012, f"{m[key]:.3f}", ha="center", va="bottom", fontsize=9)
+                ax.text(x, m[key] + 0.011 * top, _num(m[key], 3, lang), ha="center", va="bottom", fontsize=9)
             if key == "M":  # no ordinary-recall ceiling is on file, so that panel has no ceiling labels
-                ax.text(gi, 1.04, f"ceiling {ceil[dec]['M']:.3f}", ha="center", va="bottom", fontsize=8.5,
-                        color="#333333", style="italic")
-        ax.set_xticks(range(len(decs)), [DESCRIPTION[d] for d in decs])
-        ax.set_ylim(0, 1.12)
+                ax.text(gi, top * 0.985, L["ceiling"].format(_num(ceil[dec]["M"], 3, lang)), ha="center", va="top",
+                        fontsize=8.5, color="#333333", style="italic")
+        ax.set_xticks(range(len(decs)), [L["groups"][d] for d in decs])
+        ax.set_ylim(0, top)
+        if lang == "cs":
+            ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}".replace(".", ",")))
         ax.set_ylabel(ylabel)
         ax.set_title(title, fontsize=11)
         ax.spines[["top", "right"]].set_visible(False)
-    handles = [Patch(facecolor="#555555", alpha=0.45, label="64^2 planes"),
-               Patch(facecolor="#555555", alpha=1.0, label="128^2 planes")]
+    handles = [Patch(facecolor="#555555", alpha=0.45, label=L["p64"]),
+               Patch(facecolor="#555555", alpha=1.0, label=L["p128"])]
     fig.legend(handles=handles, loc="upper center", ncol=2, frameon=False, bbox_to_anchor=(0.5, 1.0))
-    fig.text(0.5, -0.02, "hit within 1/4 voxel; 200 val shapes; 1 run per setting", ha="center", fontsize=9,
-             color="#444444")
+    fig.text(0.5, -0.02, L["caption"], ha="center", fontsize=9, color="#444444")
     fig.tight_layout(rect=(0, 0, 1, 0.93))
-    return fig_style.save(fig, out_dir, "compare_64_128", formats=("png", "pdf"))
+    stem = "compare_64_128" if lang == "en" else "compare_64_128_cs"
+    return fig_style.save(fig, out_dir, stem, formats=("png", "pdf"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -289,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "report.json").write_text(json.dumps(doc, indent=1, default=float), encoding="utf-8")
     (args.out / "report.md").write_text(report_md(doc, data, its), encoding="utf-8")
-    paths = figure(data, doc["ceilings"], args.final, args.fig)
+    paths = figure(data, doc["ceilings"], args.final, args.fig, "en") + figure(data, doc["ceilings"], args.final, args.fig, "cs")
     print(f"verdict {doc['verdict']['status']} ({doc['verdict']['reason']}); missing {len(missing)} -> {args.out}")
     for path in paths:
         print(f"figure -> {path}")
