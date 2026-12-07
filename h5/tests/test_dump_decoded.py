@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -88,6 +90,79 @@ def test_save_refuses_a_lossy_cast(tmp_path):
     with pytest.raises(ValueError, match="not lossless"):
         D.save_shape(tmp_path / "bad.npz", "1", [bad, bad, bad], None, {"setting_name": "s", "setting": {}})
     assert not (tmp_path / "bad.npz").exists()
+
+
+def test_shape_selection_takes_the_window_from_start():
+    ids = [f"s{i}" for i in range(250)]
+    assert D.shape_selection(ids, 0, 3) == ["s0", "s1", "s2"]
+    assert D.shape_selection(ids, 200, 50) == ids[200:250]
+    assert D.shape_selection(ids, 200, 50)[0] == "s200" and D.shape_selection(ids, 200, 50)[-1] == "s249"
+
+
+def test_shape_selection_refuses_a_window_past_the_split():
+    ids = [f"s{i}" for i in range(250)]
+    with pytest.raises(SystemExit, match="exceed"):
+        D.shape_selection(ids, 210, 50)
+    with pytest.raises(SystemExit, match="exceed"):
+        D.shape_selection(ids, 250, 1)
+    with pytest.raises(SystemExit, match=">= 0"):
+        D.shape_selection(ids, -1, 5)
+
+
+def test_manifest_key_with_another_start_is_another_dump():
+    man = {"run_dir": "r", "checkpoint": "c.pt", "setting_name": "s", "split": "val", "start": 200, "n_shapes": 50}
+    other = dict(man, start=0)
+    assert D._manifest_key(man) != D._manifest_key(other)
+    assert D._manifest_key(man) == D._manifest_key(dict(man))
+
+
+def test_old_manifest_without_start_reads_as_zero():
+    old = {"run_dir": "r", "checkpoint": "c.pt", "setting_name": "s", "split": "val", "n_shapes": 200}
+    assert D._manifest_key(old) == D._manifest_key(dict(old, start=0))
+    assert D._manifest_key(old) != D._manifest_key(dict(old, start=200))
+
+
+def _fake_run(tmp_path: Path) -> Path:
+    """A run directory with the config and the sidecar of a checkpoint; the checkpoint itself is never loaded here."""
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "config.json").write_text('{"target": "occfrac_128"}', encoding="utf-8")
+    (run / "model_it1.pt").write_bytes(b"")
+    (run / "model_it1.json").write_text('{"iteration": 1, "setting": {"occ_snap": null}}', encoding="utf-8")
+    return run
+
+
+def _dump_args(run: Path, out: Path, start: int) -> argparse.Namespace:
+    return argparse.Namespace(run_dir=run, checkpoint="model_it1.pt", setting='{"occ_mode": "binarize"}', split="val",
+                              start=start, n_shapes=5, device="cpu", dry_run=False, out=out)
+
+
+def test_start_mismatch_stops_the_dump(tmp_path, monkeypatch):
+    """A dump written from shape 0 is not resumed from shape 200: the dump stops before any shape is decoded."""
+    monkeypatch.setattr(D, "shape_ids", lambda split, root=None: [f"s{i}" for i in range(250)])
+    run = _fake_run(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    man = {"run_root": "", "run_name": "run", "run_dir": str(run), "checkpoint": "model_it1.pt", "target": "occfrac_128",
+           "iteration": 1, "setting": {"occ_mode": "binarize"}, "setting_name": D.setting_name({"occ_mode": "binarize"}),
+           "split": "val", "n_shapes": 5, "shape_ids": [f"s{i}" for i in range(5)], "start": 0}
+    (out / D.MANIFEST).write_text(json.dumps(man), encoding="utf-8")
+    with pytest.raises(SystemExit, match="another run or setting"):
+        D.dump(_dump_args(run, out, start=200))
+
+
+def test_old_manifest_without_start_resumes_from_zero(tmp_path, monkeypatch):
+    """A manifest written before --start has no 'start' key: it matches a dump with start 0, not with start 200."""
+    monkeypatch.setattr(D, "shape_ids", lambda split, root=None: [f"s{i}" for i in range(250)])
+    run = _fake_run(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    man = {"run_root": "", "run_name": "run", "run_dir": str(run), "checkpoint": "model_it1.pt", "target": "occfrac_128",
+           "iteration": 1, "setting": {"occ_mode": "binarize"}, "setting_name": D.setting_name({"occ_mode": "binarize"}),
+           "split": "val", "n_shapes": 5, "shape_ids": [f"s{i}" for i in range(5)]}
+    (out / D.MANIFEST).write_text(json.dumps(man), encoding="utf-8")
+    with pytest.raises(SystemExit, match="another run or setting"):
+        D.dump(_dump_args(run, out, start=200))
 
 
 def test_ray_layout_is_axis_major():

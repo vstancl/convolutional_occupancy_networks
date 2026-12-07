@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 """F1 dumps: the decoded hits of every ray of the first 200 val shapes (and, for occfrac_128, the raw fractions).
+``--start S`` takes the shapes S .. S+n_shapes-1 of the split instead (F2b: val positions 200-249, ``--start 200 --n-shapes 50``).
 
     cd ~/PhD/convonet && .venv/bin/python h5/scripts/dump_decoded.py dump \\
         --run-dir ~/PhD/runs/k1_1/hits_8 --checkpoint model_it120000.pt --out ~/PhD/runs/f1_dumps/k1_1_hits_8
@@ -157,8 +158,18 @@ def resolve_setting(text: str, side: dict) -> dict:
     return st
 
 
+def shape_selection(split_ids: list[str], start: int, n: int) -> list[str]:
+    """The shapes ``[start, start + n)`` of a split's list; a split too short for that is an error."""
+    if start < 0 or n < 1:
+        raise SystemExit(f"--start must be >= 0 and --n-shapes >= 1 (got {start}, {n})")
+    if start + n > len(split_ids):
+        raise SystemExit(f"{start} + {n} shapes exceed the split's {len(split_ids)} shapes")
+    return split_ids[start:start + n]
+
+
 def _manifest_key(man: dict) -> tuple:
-    return (man["run_dir"], man["checkpoint"], man["setting_name"], man["split"], man["n_shapes"])
+    # a manifest written before --start existed holds the shapes from 0
+    return (man["run_dir"], man["checkpoint"], man["setting_name"], man["split"], man.get("start", 0), man["n_shapes"])
 
 
 def dump(args: argparse.Namespace) -> int:
@@ -168,13 +179,11 @@ def dump(args: argparse.Namespace) -> int:
     target, ck, side = read_run(run_dir, args.checkpoint)
     setting = resolve_setting(args.setting, side)
     n = DRY_SHAPES if args.dry_run else args.n_shapes
-    ids = shape_ids(args.split, DATA_ROOT)[:n]
-    if len(ids) != n:
-        raise SystemExit(f"{args.split}.lst has only {len(ids)} shapes")
+    ids = shape_selection(shape_ids(args.split, DATA_ROOT), args.start, n)
     man = {"run_root": run_dir.parent.name, "run_name": run_dir.name, "run_dir": str(run_dir),
            "checkpoint": args.checkpoint, "target": target, "iteration": side.get("iteration"),
            "training_setting": side["setting"], "setting": setting, "setting_name": setting_name(setting),
-           "split": args.split, "n_shapes": n, "shape_ids": ids, "dry_run": bool(args.dry_run)}
+           "split": args.split, "start": args.start, "n_shapes": n, "shape_ids": ids, "dry_run": bool(args.dry_run)}
     out.mkdir(parents=True, exist_ok=True)
     path = out / MANIFEST
     prev_wall = 0.0
@@ -377,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--checkpoint", default="model_it120000.pt")
     d.add_argument("--setting", default="training", help="'training' (the sidecar setting) or a JSON object")
     d.add_argument("--split", default=SPLIT)
+    d.add_argument("--start", type=int, default=0, help="index in the split's list of the first shape")
     d.add_argument("--n-shapes", type=int, default=N_SHAPES)
     d.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     d.add_argument("--dry-run", action="store_true", help=f"{DRY_SHAPES} shapes on the CPU")
