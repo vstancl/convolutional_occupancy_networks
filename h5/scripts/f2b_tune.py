@@ -24,16 +24,25 @@ fractions ``occ_fraction(gt[a], 128)``, setting ``sigma_e = 1e-4``, ``kappa = 0.
 counts and M, F1, ordinary recall, decoded/GT ratio, precision and recall are compared with the entry of
 ``f1_model_params.json`` (csgbox decision 64). Any missing entry or definition difference stops the check (exit 2).
 A mismatch is a FAIL (exit 1). Output: ``h5/results/f2b/c1.md``.
+
+Subcommand ``tune`` (F2b step: sigma_e and kappa of ``decode_occfrac_model`` for each K1 occfrac_128 network, on the
+tuning shapes val 200-249 only): the fractions of the two dumps ``~/PhD/runs/f2b_tune_dumps/*`` (manifest checked, never
+anything under ``~/PhD/runs/f1_dumps``), scored on the 63-point grid ``SIGMA_E_GRID`` x ``KAPPA_GRID``. The selection
+per dump is ``S_F1`` (``train._select`` on the grid, F1 at delta 0.002 in ``RATIO_BAND``) and ``S_M`` (the highest old M
+among the in-band points). If ``S_F1`` lies on the edge of the grid the outward points are scored once and both
+selections are made again on the union. Output: ``h5/results/f2b/tune.md`` and ``tune.json``.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import multiprocessing as mp
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 H5_DIR = Path(__file__).resolve().parents[1]
@@ -52,6 +61,8 @@ from csgbox.ceilings import RayHits, decode_occfrac_model, evaluate_axis, evalua
 from csgbox.constants import F1_TUNE_SHAPES, F1_TUNE_SPLIT, GATE_HIT_DELTA, GEN_CHECK_N  # noqa: E402
 from csgbox.thin import CLASSES  # noqa: E402
 from csgbox.tree import from_json  # noqa: E402
+from dump_decoded import load_shape  # noqa: E402
+import train  # noqa: E402  (train._select: the selection rule of the validations, imported not copied)
 
 DELTA: float = GATE_HIT_DELTA
 M_FRAC: int = GEN_CHECK_N  # cells per ray of the fractions
@@ -247,6 +258,386 @@ def run_c1(args) -> int:
     return 0 if all(r["pass"] for r in rows) else 1
 
 
+# ---------------------------------------------------------------- tuning (subcommand tune)
+
+SIGMA_E_GRID: tuple[float, ...] = (0.01, 0.02, 0.03, 0.05, 0.07, 0.1, 0.15, 0.2, 0.3)  # decoder sigma_e (outer loop)
+KAPPA_GRID: tuple[float, ...] = (0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0)  # decoder kappa (inner loop)
+GRID: tuple[tuple[float, float], ...] = tuple((s, k) for s in SIGMA_E_GRID for k in KAPPA_GRID)  # 63 points, sigma_e outer
+EDGE_SIGMA_E: tuple[float, float] = (0.005, 0.45)  # outward step beyond the (low, high) sigma_e of the grid
+EDGE_KAPPA: tuple[float, float] = (0.0625, 16.0)  # outward step beyond the (low, high) kappa of the grid
+TUNE_DUMPS: tuple[str, ...] = ("k1_1_occfrac_128_binarize", "k1_128_occfrac_128_p128")
+TUNE_ROOT: Path = Path.home() / "PhD" / "runs" / "f2b_tune_dumps"
+F1_DUMPS: Path = Path.home() / "PhD" / "runs" / "f1_dumps"  # the tuning never reads these
+TUNE_START: int = 200  # val positions 200 .. 249
+TUNE_SHAPES: int = 50
+TUNE_TARGET: str = "occfrac_128"
+TUNE_WORKERS: int = 24
+HIST_BINS: int = 1000  # fixed histogram of |predicted - exact| on [0, 1]
+QUANTILES: tuple[float, ...] = (0.5, 0.9, 0.99)
+GROUPS: tuple[str, ...] = ("GT-empty", "GT-full", "partial")
+
+
+def _is_under(p: Path, root: Path) -> bool:
+    return p == root or root in p.parents
+
+
+def check_dump(dump_dir: Path, data: Path) -> dict:
+    """Manifest of a complete tuning dump: val 200-249, occfrac_128, every shape file present. StopCheck otherwise."""
+    d = Path(dump_dir).expanduser().resolve()
+    if _is_under(d, F1_DUMPS.resolve()):
+        raise StopCheck(f"STOP: {d} is under the F1 dumps, which the F2b tuning must not read")
+    want = shape_ids("val", data)[TUNE_START:TUNE_START + TUNE_SHAPES]
+    if len(want) != TUNE_SHAPES:
+        raise StopCheck(f"STOP: the val split has too few shapes for positions {TUNE_START}-{TUNE_START + TUNE_SHAPES - 1}")
+    path = d / "manifest.json"
+    if not path.exists():
+        raise StopCheck(f"STOP: no manifest.json in {d}")
+    man = json.loads(path.read_text(encoding="utf-8"))
+    checks = {"complete": man.get("complete") is True, "dry_run": man.get("dry_run") is False,
+              "split": man.get("split") == "val", "start": man.get("start") == TUNE_START,
+              "n_shapes": man.get("n_shapes") == TUNE_SHAPES, "shape_ids": man.get("shape_ids") == want,
+              "target": man.get("target") == TUNE_TARGET}
+    bad = [k for k, ok in checks.items() if not ok]
+    if bad:
+        raise StopCheck(f"STOP: {d}: manifest check(s) failed: {', '.join(bad)}")
+    missing = [s for s in want if not (d / f"{s}.npz").exists()]
+    if missing:
+        raise StopCheck(f"STOP: {d}: {len(missing)} shape file(s) missing, e.g. {missing[0]}.npz")
+    return man
+
+
+def point_record(sigma_e: float, kappa: float, counts: dict) -> dict:
+    """One grid point: its settings, the additive counts and the metrics."""
+    return {"sigma_e": float(sigma_e), "kappa": float(kappa), **{f: counts[f] for f in FIELDS}, **metrics(counts)}
+
+
+def _key(x: float) -> float:
+    """NaN ranks below every number in a maximum."""
+    return -math.inf if x != x else x
+
+
+def select_s_f1(records: list[dict]) -> dict:
+    """S_F1: ``train._select`` on the records in order. Returns its ``index``, ``ratio`` and ``in_band``."""
+    summaries = [{"dec_hits": r["dec_hits"], "gt_hits": r["gt_hits"],
+                  "deltas": {train.SELECTION_DELTA: {"f1": r["F1"]}}} for r in records]
+    ch = train._select(summaries)
+    return {"index": ch["index"], "ratio": ch["ratio"], "in_band": ch["in_band"]}
+
+
+def select_s_m(records: list[dict]) -> int | None:
+    """S_M: the highest old M among the in-band points; ties by F1, then the first in order. None if none is in band."""
+    best: tuple[tuple[float, float], int] | None = None
+    for i, r in enumerate(records):
+        if not r["in_band"]:
+            continue
+        key = (_key(r["M"]), _key(r["F1"]))
+        if best is None or key > best[0]:  # strict: an equal key keeps the earlier point
+            best = (key, i)
+    return None if best is None else best[1]
+
+
+def edge_sides(sigma_e: float, kappa: float, sigmas=SIGMA_E_GRID, kappas=KAPPA_GRID) -> list[str]:
+    """The sides of the grid (``sigmas``, ``kappas`` as the value sets) that the point lies on."""
+    sides = []
+    if sigma_e == min(sigmas):
+        sides.append("sigma_e low")
+    if sigma_e == max(sigmas):
+        sides.append("sigma_e high")
+    if kappa == min(kappas):
+        sides.append("kappa low")
+    if kappa == max(kappas):
+        sides.append("kappa high")
+    return sides
+
+
+def extension_points(sides: list[str]) -> list[tuple[float, float]]:
+    """The outward steps of the touched sides: 7 per sigma_e side, 9 per kappa side, and 1 corner point if both."""
+    pts: list[tuple[float, float]] = []
+    if "sigma_e low" in sides:
+        pts += [(EDGE_SIGMA_E[0], k) for k in KAPPA_GRID]
+    if "sigma_e high" in sides:
+        pts += [(EDGE_SIGMA_E[1], k) for k in KAPPA_GRID]
+    if "kappa low" in sides:
+        pts += [(s, EDGE_KAPPA[0]) for s in SIGMA_E_GRID]
+    if "kappa high" in sides:
+        pts += [(s, EDGE_KAPPA[1]) for s in SIGMA_E_GRID]
+    s_out = EDGE_SIGMA_E[0] if "sigma_e low" in sides else EDGE_SIGMA_E[1] if "sigma_e high" in sides else None
+    k_out = EDGE_KAPPA[0] if "kappa low" in sides else EDGE_KAPPA[1] if "kappa high" in sides else None
+    if s_out is not None and k_out is not None:
+        pts.append((s_out, k_out))
+    return pts
+
+
+def select_all(base: list[dict], score_extra: Callable[[list[tuple[float, float]]], list[dict]]) -> dict:
+    """S_F1 and S_M on the base grid; if S_F1 is on the edge, the outward points are scored by ``score_extra`` (called
+    at most once) and both selections are made again on the union (base first, then the added points)."""
+    first = select_s_f1(base)
+    p = base[first["index"]]
+    sides = edge_sides(p["sigma_e"], p["kappa"])
+    edge = {"base_S_F1": {"index": first["index"], "sigma_e": p["sigma_e"], "kappa": p["kappa"]},
+            "on_edge": bool(sides), "sides": sides, "extended": False, "n_added": 0, "added": [],
+            "edge_after_extension": None}
+    records = list(base)
+    if sides:
+        pts = extension_points(sides)
+        added = list(score_extra(pts))
+        if len(added) != len(pts):
+            raise ValueError("score_extra must return one record per point")
+        records += added
+        edge.update(extended=True, n_added=len(pts), added=[[s, k] for s, k in pts])
+    s_f1 = select_s_f1(records)
+    s_m = select_s_m(records)
+    if edge["extended"]:
+        q = records[s_f1["index"]]
+        edge["edge_after_extension"] = bool(edge_sides(q["sigma_e"], q["kappa"],
+                                                       {r["sigma_e"] for r in records}, {r["kappa"] for r in records}))
+
+    def _chosen(i: int, sel: dict) -> dict:
+        return {**records[i], "index": i, "source": "base" if i < len(base) else "extension",
+                "ratio": sel["ratio"], "in_band": sel["in_band"]}
+
+    return {"records": records, "edge": edge,
+            "S_F1": _chosen(s_f1["index"], s_f1),
+            "S_M": None if s_m is None else {**records[s_m], "index": s_m,
+                                             "source": "base" if s_m < len(base) else "extension"}}
+
+
+def hist_quantile(hist, q: float) -> float:
+    """Upper edge of the bin where the cumulative count reaches q of the total (NaN for an empty histogram)."""
+    h = np.asarray(hist, dtype=np.int64)
+    total = int(h.sum())
+    if total == 0:
+        return float("nan")
+    k = int(np.searchsorted(np.cumsum(h), q * total, side="left"))
+    return (k + 1) / len(h)
+
+
+def _hist_index(err: np.ndarray) -> np.ndarray:
+    """Bin of an absolute error in [0, 1] of the HIST_BINS equal bins (1.0 falls in the last bin)."""
+    if np.any(err < 0) or np.any(err > 1):
+        raise ValueError("absolute error outside [0, 1]")
+    return np.minimum((err * HIST_BINS).astype(np.int64), HIST_BINS - 1)
+
+
+def _diag(gt: list[RayHits], frac: np.ndarray) -> dict:
+    """Per group (GT-empty, GT-full, partial) of one shape: cell count, sum of predicted, sum of squared error and the
+    histogram of |predicted - exact|. ``exact`` is ``occ_fraction(gt[a], 128)``, the exact fractions."""
+    n = np.zeros(3, dtype=np.int64)
+    sp, sq = np.zeros(3), np.zeros(3)
+    hist = np.zeros((3, HIST_BINS), dtype=np.int64)
+    for a in range(3):
+        exact = occ_fraction(gt[a], M_FRAC)
+        pred = np.asarray(frac[a], dtype=np.float64)
+        if exact.shape != pred.shape:
+            raise ValueError(f"axis {a}: exact {exact.shape} and predicted {pred.shape} differ")
+        err = np.abs(pred - exact)
+        bins = _hist_index(err)
+        cls = np.where(exact == 0.0, 0, np.where(exact == 1.0, 1, 2))
+        for g in range(3):
+            m = cls == g
+            n[g] += int(m.sum())
+            sp[g] += float(pred[m].sum())
+            sq[g] += float((err[m] ** 2).sum())
+            hist[g] += np.bincount(bins[m], minlength=HIST_BINS)
+    return {"n": n.tolist(), "sum_pred": sp.tolist(), "sumsq_err": sq.tolist(), "hist": hist.tolist()}
+
+
+def _merge_diag(parts: list[dict]) -> dict:
+    n = np.zeros(3, dtype=np.int64)
+    sp, sq = np.zeros(3), np.zeros(3)
+    hist = np.zeros((3, HIST_BINS), dtype=np.int64)
+    for p in parts:  # in list order
+        n += np.asarray(p["n"], dtype=np.int64)
+        sp += np.asarray(p["sum_pred"])
+        sq += np.asarray(p["sumsq_err"])
+        hist += np.asarray(p["hist"], dtype=np.int64)
+    return {"n": n.tolist(), "sum_pred": sp.tolist(), "sumsq_err": sq.tolist(), "hist": hist.tolist()}
+
+
+def diag_summary(diag: dict) -> list[dict]:
+    """One row per group: cells, mean predicted, RMS of (predicted - exact), and the |error| quantiles from the histogram."""
+    rows = []
+    for g, name in enumerate(GROUPS):
+        n = diag["n"][g]
+        rows.append({"group": name, "cells": n,
+                     "mean_pred": diag["sum_pred"][g] / n if n else float("nan"),
+                     "rms": math.sqrt(diag["sumsq_err"][g] / n) if n else float("nan"),
+                     **{f"q{int(round(q * 100))}": hist_quantile(diag["hist"][g], q) for q in QUANTILES},
+                     "hist": diag["hist"][g]})
+    return rows
+
+
+def _tune_job(job):
+    """Worker: the exact fractions of one shape from the dump and the GT of the shape, scored with the settings."""
+    sid, npz, settings, with_diag, data = job
+    _hits, frac, meta = load_shape(npz)
+    if frac is None or meta.get("shape_id") != sid:
+        raise ValueError(f"{npz}: no fractions, or another shape")
+    tree = from_json((data / "csg" / sid / "tree.json").read_text(encoding="utf-8"))
+    gt = [gt_hits(tree, a, GEN_CHECK_N) for a in range(3)]
+    return {"counts": score_shape(gt, frac, settings), "diag": _diag(gt, frac) if with_diag else None}
+
+
+def _score_dumps(pool, names: list[str], sids: dict, dirs: dict, settings, with_diag: bool, data: Path) -> dict:
+    """Pool over the (dump, shape) jobs; per dump the merged counts (per setting) and the merged diagnostic."""
+    jobs, owner = [], []
+    for n in names:
+        for sid in sids[n]:
+            jobs.append((sid, dirs[n] / f"{sid}.npz", list(settings), with_diag, data))
+            owner.append(n)
+    results = list(pool.imap(_tune_job, jobs))  # ordered: the merge follows the job list
+    out = {}
+    for n in names:
+        parts = [r for r, o in zip(results, owner) if o == n]
+        out[n] = (merge([r["counts"] for r in parts]), _merge_diag([r["diag"] for r in parts]) if with_diag else None)
+    return out
+
+
+def _clean(x):
+    """JSON-ready: NaN becomes None, tuples become lists."""
+    if isinstance(x, float) and x != x:
+        return None
+    if isinstance(x, dict):
+        return {k: _clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_clean(v) for v in x]
+    return x
+
+
+def _f(x) -> str:
+    if x is None:
+        return "–"
+    if isinstance(x, bool):
+        return str(x)
+    if isinstance(x, float):
+        return "nan" if x != x else f"{x:.6g}"
+    return str(x)
+
+
+GRID_COLS = ("sigma_e", "kappa", "in band", "M", "M_mir", "F1", "precision", "recall", "ordinary recall", "ratio")
+
+
+def _grid_row(r: dict) -> str:
+    vals = [r["sigma_e"], r["kappa"], r["in_band"], r["M"], r["M_mir"], r["F1"], r["precision"], r["recall"],
+            r["ord_recall"], r["ratio"]]
+    return "| " + " | ".join(_f(v) for v in vals) + " |"
+
+
+def _grid_table(rows: list[dict]) -> list[str]:
+    return ["| " + " | ".join(GRID_COLS) + " |", "|" + "---|" * len(GRID_COLS)] + [_grid_row(r) for r in rows]
+
+
+SEL_FIELDS = ("index", "source", "sigma_e", "kappa", "in_band", "ratio", "M", "M_mir", "F1", "precision", "recall",
+              "ord_recall", "gt_hits", "dec_hits", "matched", "wg_total", "wg_recalled_old", "wg_recalled_mir",
+              "ord_n", "ord_matched")
+
+
+def _sel_table(s1: dict, sm: dict | None) -> list[str]:
+    L = ["| field | S_F1 | S_M |", "|---|---|---|"]
+    for f in SEL_FIELDS:
+        L.append(f"| {f} | {_f(s1.get(f))} | {'none: no point in band' if sm is None else _f(sm.get(f))} |")
+    return L
+
+
+def tune_markdown(dumps: dict, info: dict) -> str:
+    L = ["# F2b tuning: sigma_e and kappa of `decode_occfrac_model` on the tuning shapes (val 200-249)", "",
+         "Scores only the tuning dumps `~/PhD/runs/f2b_tune_dumps/*` and the GT of the tuning shapes (no f1_dumps, no "
+         "val shapes 0-199). Selection rule: pre-registered (F2b), see `h5/scripts/f2b_tune.py`.", "",
+         f"- h5 commit: {info['h5_commit']}",
+         f"- csgbox commit: {info['csgbox_commit']}",
+         f"- Shapes: val positions {TUNE_START}-{TUNE_START + TUNE_SHAPES - 1}, ids {info['shape_ids'][0]} to "
+         f"{info['shape_ids'][-1]} ({TUNE_SHAPES} per dump)"
+         + (f"; **dry run: first {info['limit']} shapes of each dump**" if info["limit"] else "") + ".",
+         f"- Grid: sigma_e {list(SIGMA_E_GRID)} x kappa {list(KAPPA_GRID)} = {len(GRID)} points (sigma_e outer). "
+         f"Decoding of the stored float32 fractions of the dumps; N = {M_FRAC}, match delta = {DELTA}, all 3 axes.",
+         f"- Runtime: {info['runtime_s']:.1f} s on {info['workers']} workers.",
+         f"- Check C1 (scoring core against the F1 tuning): [c1.md](c1.md)", ""]
+    for name, d in dumps.items():
+        m = info["dumps"][name]
+        L += [f"## {name}", "",
+              f"- Dump: `{m['dump_dir']}`",
+              f"- Run: `{m['run_dir']}`, checkpoint `{m['checkpoint']}` (iteration {m['iteration']}), training setting "
+              f"`{m['training_setting']}`, dumped setting `{m['setting_name']}`.",
+              f"- Shapes scored: {len(m['scored_shape_ids'])}.", "",
+              "### Grid", ""] + _grid_table(d["grid"]) + [""]
+        sel = d["selection"]
+        L += ["### Selected", "", f"S_F1 (decides) and S_M (descriptive), selection over "
+              f"{'the union of grid and extension' if sel['edge']['extended'] else 'the grid'}:", ""]
+        L += _sel_table(sel["S_F1"], sel["S_M"]) + [""]
+        e = sel["edge"]
+        L += ["### Edge rule", "",
+              f"- S_F1 on the edge of the grid: {'yes, sides ' + ', '.join(e['sides']) if e['on_edge'] else 'no'}.",
+              f"- Extended: {'yes' if e['extended'] else 'no'}.",
+              f"- Sides: {', '.join(e['sides']) if e['sides'] else 'none'}.",
+              f"- Points added: {e['n_added']}.",
+              f"- Edge after extension: {_f(e['edge_after_extension']) if e['extended'] else 'not extended'}.", ""]
+        if e["extended"]:
+            ext = d["records"][len(d["grid"]):]
+            L += ["### Extension points (scored once)", ""] + _grid_table(ext) + [""]
+        L += ["### Diagnostic (descriptive, no influence on the selection)", "",
+              "Cells split by the exact fraction `occ_fraction(gt[a], 128)`; |predicted - exact| quantiles from a "
+              f"histogram of {HIST_BINS} equal bins on [0, 1] (upper bin edge).", "",
+              "| group | cells | mean predicted | RMS (predicted - exact) | 50 % | 90 % | 99 % |",
+              "|---|---|---|---|---|---|---|"]
+        for g in d["diagnostic"]:
+            L.append(f"| {g['group']} | {g['cells']} | {_f(g['mean_pred'])} | {_f(g['rms'])} | {_f(g['q50'])} | "
+                     f"{_f(g['q90'])} | {_f(g['q99'])} |")
+        L.append("")
+    return "\n".join(L) + "\n"
+
+
+def tune_json(dumps: dict, info: dict) -> dict:
+    selected = {n: {"S_F1": d["selection"]["S_F1"], "S_M": d["selection"]["S_M"]} for n, d in dumps.items()}
+    per = {n: {"info": info["dumps"][n], "grid": d["grid"], "extension": d["records"][len(d["grid"]):],
+               "edge": d["selection"]["edge"], "diagnostic": d["diagnostic"]} for n, d in dumps.items()}
+    return _clean({"header": info, "dumps": per, "selected": selected})
+
+
+def run_tune(args) -> int:
+    paths = [Path(p) for p in args.dump] if args.dump else [TUNE_ROOT / n for n in TUNE_DUMPS]
+    dirs = {}
+    for p in paths:
+        d = p.expanduser().resolve()
+        if d.name in dirs:
+            raise StopCheck(f"STOP: two dumps named {d.name}")
+        dirs[d.name] = d
+    if args.limit is not None and args.limit < 1:
+        raise StopCheck("STOP: --limit must be >= 1")
+    names = list(dirs)
+    mans = {n: check_dump(dirs[n], args.data) for n in names}  # every manifest checked before any shape is read
+    sids = {n: (mans[n]["shape_ids"][:args.limit] if args.limit else list(mans[n]["shape_ids"])) for n in names}
+    h5_repo = H5_DIR.parent
+    csgbox_repo = Path(csgbox.__file__).resolve().parents[1]
+    h5_state, csgbox_state = _repo_state(h5_repo), _repo_state(csgbox_repo)
+    t0 = time.perf_counter()
+    dumps: dict = {}
+    with mp.Pool(args.workers) as pool:
+        first = _score_dumps(pool, names, sids, dirs, GRID, True, args.data)
+        for n in names:
+            counts, diag = first[n]
+            base = [point_record(s, k, c) for (s, k), c in zip(GRID, counts)]
+
+            def score_extra(pts, n=n):
+                cs, _ = _score_dumps(pool, [n], sids, dirs, pts, False, args.data)[n]
+                return [point_record(s, k, c) for (s, k), c in zip(pts, cs)]
+
+            sel = select_all(base, score_extra)
+            dumps[n] = {"grid": base, "records": sel["records"], "selection": {k: sel[k] for k in ("S_F1", "S_M", "edge")},
+                        "diagnostic": diag_summary(diag)}
+    runtime = time.perf_counter() - t0
+    shape_ids_all = mans[names[0]]["shape_ids"]
+    info = {"h5_commit": h5_state, "csgbox_commit": csgbox_state, "shape_ids": [shape_ids_all[0], shape_ids_all[-1]],
+            "limit": args.limit, "runtime_s": runtime, "workers": args.workers,
+            "dumps": {n: {"dump_dir": str(dirs[n]), "run_dir": mans[n]["run_dir"], "checkpoint": mans[n]["checkpoint"],
+                          "iteration": mans[n]["iteration"], "training_setting": mans[n]["training_setting"],
+                          "setting_name": mans[n]["setting_name"], "scored_shape_ids": sids[n]} for n in names}}
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    (args.out_dir / "tune.md").write_text(tune_markdown(dumps, info), encoding="utf-8")
+    (args.out_dir / "tune.json").write_text(json.dumps(tune_json(dumps, info), indent=1), encoding="utf-8")
+    print((args.out_dir / "tune.md").read_text(encoding="utf-8"))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -254,9 +645,16 @@ def main(argv: list[str] | None = None) -> int:
     c1.add_argument("--data", type=Path, default=DATA_ROOT)
     c1.add_argument("--workers", type=int, default=24)
     c1.add_argument("--out", type=Path, default=REPORT_DIR / "c1.md")
+    t = sub.add_parser("tune", help="sigma_e and kappa of each occfrac_128 dump, on the tuning shapes")
+    t.add_argument("--dump", type=Path, action="append", default=None,
+                   help="a dump directory (repeatable); default: the two of ~/PhD/runs/f2b_tune_dumps")
+    t.add_argument("--data", type=Path, default=DATA_ROOT)
+    t.add_argument("--workers", type=int, default=TUNE_WORKERS)
+    t.add_argument("--limit", type=int, default=None, help="the first N shapes of each dump (dry run)")
+    t.add_argument("--out-dir", type=Path, default=REPORT_DIR)
     args = p.parse_args(argv)
     try:
-        return run_c1(args)
+        return run_c1(args) if args.cmd == "c1" else run_tune(args)
     except StopCheck as e:
         print(e, file=sys.stderr)
         return 2

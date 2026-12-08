@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 from pathlib import Path
@@ -160,3 +161,157 @@ def test_metrics_nan_is_not_in_band_and_formula_matches_aggregate_order():
     assert math.isnan(m["M"])
     prec, rec = 5 / 9, 5 / 7
     assert _same(m["F1"], 2 * prec * rec / (prec + rec))
+
+
+# ---------------------------------------------------------------- tune: selection (S_F1, S_M, edge rule)
+
+import train  # noqa: E402
+
+
+def _rec(sigma_e: float, kappa: float, dec: int, gt: int, f1: float, M: float = 0.5, in_band: bool | None = None) -> dict:
+    """A synthetic grid record with the keys the selection reads."""
+    ratio = dec / gt
+    band = bool(0.8 <= ratio <= 1.25) if in_band is None else in_band
+    return {"sigma_e": sigma_e, "kappa": kappa, "dec_hits": dec, "gt_hits": gt, "F1": f1, "M": M, "in_band": band}
+
+
+def test_s_f1_equals_train_select_when_best_f1_is_out_of_band():
+    # the best F1 (0.95) sits at ratio 0.5, out of band: the choice must be the best in-band point, as train._select
+    grid = [_rec(0.01, 0.125, 50, 100, 0.95), _rec(0.02, 0.125, 100, 100, 0.40), _rec(0.03, 0.125, 110, 100, 0.60),
+            _rec(0.05, 0.125, 200, 100, 0.99)]
+    s = F.select_s_f1(grid)
+    expected_index = max((i for i, r in enumerate(grid) if r["in_band"]), key=lambda i: grid[i]["F1"])
+    assert s["index"] == expected_index == 2
+    summaries = [{"dec_hits": r["dec_hits"], "gt_hits": r["gt_hits"], "deltas": {"0.002": {"f1": r["F1"]}}} for r in grid]
+    ref = train._select(summaries)
+    assert s["index"] == ref["index"] and s["in_band"] is ref["in_band"] is True
+    assert s["ratio"] == ref["ratio"] == pytest.approx(1.1)
+
+
+def test_s_f1_no_point_in_band_is_closest_then_higher_f1():
+    # ratios 0.1 (distance 0.7), 0.6 and 0.6 (distance 0.2 each): the nearest ratio wins, ties by the higher F1
+    grid = [_rec(0.01, 0.125, 10, 100, 0.9), _rec(0.02, 0.125, 60, 100, 0.2), _rec(0.03, 0.125, 60, 100, 0.5)]
+    s = F.select_s_f1(grid)
+    assert s["in_band"] is False and s["index"] == 2
+
+
+def test_s_m_highest_m_among_in_band_ties_by_f1_then_order():
+    grid = [_rec(0.01, 0.5, 100, 100, 0.3, M=0.5), _rec(0.02, 0.5, 100, 100, 0.2, M=0.7),
+            _rec(0.03, 0.5, 100, 100, 0.4, M=0.7), _rec(0.05, 0.5, 300, 100, 0.9, M=0.99)]
+    assert F.select_s_m(grid) == 2  # M 0.7 ties; F1 0.4 beats 0.2; the out-of-band M 0.99 is ignored
+    tie = [_rec(0.01, 0.5, 100, 100, 0.4, M=0.7), _rec(0.02, 0.5, 100, 100, 0.4, M=0.7)]
+    assert F.select_s_m(tie) == 0  # equal M and F1: the first in grid order
+
+
+def test_s_m_none_when_nothing_is_in_band():
+    grid = [_rec(0.01, 0.5, 300, 100, 0.9, M=0.9), _rec(0.02, 0.5, 10, 100, 0.8, M=0.8)]
+    assert F.select_s_m(grid) is None
+
+
+def test_edge_detection_interior_side_corner():
+    assert F.edge_sides(0.05, 1.0) == []
+    assert F.edge_sides(0.01, 0.5) == ["sigma_e low"]
+    assert F.edge_sides(0.3, 2.0) == ["sigma_e high"]
+    assert F.edge_sides(0.2, 0.125) == ["kappa low"]
+    assert F.edge_sides(0.01, 8.0) == ["sigma_e low", "kappa high"]  # corner
+
+
+def test_extension_points_are_the_outward_steps():
+    lo, hi = F.EDGE_SIGMA_E
+    klo, khi = F.EDGE_KAPPA
+    side = F.extension_points(["sigma_e low"])
+    assert len(side) == 7 and all(s == lo for s, _ in side) and [k for _, k in side] == list(F.KAPPA_GRID)
+    kside = F.extension_points(["kappa high"])
+    assert len(kside) == 9 and all(k == khi for _, k in kside) and [s for s, _ in kside] == list(F.SIGMA_E_GRID)
+    corner = F.extension_points(["sigma_e high", "kappa low"])
+    assert len(corner) == 7 + 9 + 1
+    assert (hi, klo) in corner
+    assert len(set(corner)) == len(corner)
+    assert not set(corner) & set(F.GRID)
+    assert F.extension_points([]) == []
+
+
+def test_extension_happens_at_most_once_and_selections_use_the_union():
+    # the base S_F1 is on the sigma_e high edge; the extension makes a point on the new high edge (0.45) the best
+    base = [_rec(s, k, 100, 100, 0.1) for s, k in F.GRID]
+    base[F.GRID.index((0.3, 2.0))] = _rec(0.3, 2.0, 100, 100, 0.9)
+    calls = []
+
+    def score_extra(pts):
+        calls.append(list(pts))
+        return [_rec(s, k, 100, 100, 0.95 if (s, k) == (0.45, 2.0) else 0.1) for s, k in pts]
+
+    out = F.select_all(base, score_extra)
+    assert len(calls) == 1 and len(calls[0]) == 7  # one extension of the 7 points of the sigma_e high side
+    e = out["edge"]
+    assert e["extended"] and e["sides"] == ["sigma_e high"] and e["n_added"] == 7
+    assert e["edge_after_extension"] is True  # the new S_F1 (0.45) is on the edge of the union
+    assert out["S_F1"]["sigma_e"] == 0.45 and out["S_F1"]["source"] == "extension"
+    assert out["S_M"] is not None and len(out["records"]) == len(base) + 7
+
+
+def test_no_extension_when_s_f1_is_interior():
+    base = [_rec(s, k, 100, 100, 0.1) for s, k in F.GRID]
+    base[F.GRID.index((0.05, 1.0))] = _rec(0.05, 1.0, 100, 100, 0.9)
+    called = []
+    out = F.select_all(base, lambda pts: called.append(pts) or [])
+    assert called == []
+    assert out["edge"]["extended"] is False and out["edge"]["edge_after_extension"] is None
+    assert out["S_F1"]["sigma_e"] == 0.05 and out["S_F1"]["source"] == "base"
+
+
+def test_hist_quantiles_on_known_data():
+    h = np.zeros(1000, dtype=np.int64)
+    h[0] = 10   # |error| in [0, 0.001): 10 cells
+    h[500] = 90  # |error| in [0.5, 0.501): 90 cells
+    assert F.hist_quantile(h, 0.5) == pytest.approx(0.501)
+    assert F.hist_quantile(h, 0.9) == pytest.approx(0.501)
+    assert F.hist_quantile(h, 0.99) == pytest.approx(0.501)
+    assert F.hist_quantile(h, 0.05) == pytest.approx(0.001)  # 5 cells: inside the first bin
+    assert math.isnan(F.hist_quantile(np.zeros(1000, dtype=np.int64), 0.5))
+
+
+def test_hist_index_bounds():
+    idx = F._hist_index(np.array([0.0, 0.0005, 0.5, 1.0]))
+    assert idx.tolist() == [0, 0, 500, 999]  # an error of exactly 1 falls in the last bin
+    with pytest.raises(ValueError):
+        F._hist_index(np.array([1.5]))
+
+
+# ---------------------------------------------------------------- tune: dump checks (exit 2)
+
+def test_dump_under_f1_dumps_is_refused(tmp_path):
+    assert F.main(["tune", "--dump", str(F.F1_DUMPS / "k1_1_hits_8")]) == 2
+    with pytest.raises(F.StopCheck):
+        F.check_dump(F.F1_DUMPS / "anything", DATA_ROOT)
+
+
+def _manifest(d: Path, **over) -> Path:
+    ids = shape_ids("val")[:50]
+    man = {"complete": True, "dry_run": False, "split": "val", "start": 200, "n_shapes": 50, "shape_ids": ids,
+           "target": "occfrac_128", "run_dir": "x", "checkpoint": "x", "iteration": 1, "training_setting": {},
+           "setting_name": "binarize"}
+    man.update(over)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    return d
+
+
+def test_dump_with_wrong_start_exits_2(tmp_path):
+    _val_ids(1)  # skips without the csgbox data
+    d = _manifest(tmp_path / "wrong_start", start=0)
+    assert F.main(["tune", "--dump", str(d)]) == 2
+
+
+def test_dump_with_wrong_shape_ids_or_incomplete_exits_2(tmp_path):
+    _val_ids(1)
+    d = _manifest(tmp_path / "bad_ids", shape_ids=shape_ids("val")[:50][::-1])
+    with pytest.raises(F.StopCheck):
+        F.check_dump(d, DATA_ROOT)
+    d2 = _manifest(tmp_path / "incomplete", complete=False)
+    assert F.main(["tune", "--dump", str(d2)]) == 2
+
+
+def test_dump_without_manifest_exits_2(tmp_path):
+    _val_ids(1)
+    assert F.main(["tune", "--dump", str(tmp_path / "empty")]) == 2
