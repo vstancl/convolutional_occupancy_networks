@@ -62,6 +62,7 @@ from csgbox.constants import F1_TUNE_SHAPES, F1_TUNE_SPLIT, GATE_HIT_DELTA, GEN_
 from csgbox.thin import CLASSES  # noqa: E402
 from csgbox.tree import from_json  # noqa: E402
 from dump_decoded import load_shape  # noqa: E402
+import f1_mir_report as R  # noqa: E402
 import train  # noqa: E402  (train._select: the selection rule of the validations, imported not copied)
 
 DELTA: float = GATE_HIT_DELTA
@@ -638,6 +639,241 @@ def run_tune(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- report (subcommand report)
+
+# (resolution, hits dump, occfrac_128 dump) of the F1 dumps: the rows of the report
+REPORT_CASES: tuple[tuple[int, str, str], ...] = ((64, "k1_1_hits_8", "k1_1_occfrac_128_binarize"),
+                                                  (128, "k1_128_hits_8_p128", "k1_128_occfrac_128_p128"))
+EVAL_SHAPES: int = 200  # val 0-199: the evaluation shapes of the F1 dumps
+F1_DUMPS_ROOT: Path = R.DUMPS_ROOT
+F1_REPORT_JSON: Path = H5_DIR / "results" / "f1_mir" / "report.json"
+TUNE_JSON: Path = REPORT_DIR / "tune.json"
+INVALID_NOTE: str = "out of band in tuning: invalid (F2b rule), descriptive only"
+VERDICT_V1: str = ("V1: model-decoder row invalid (no tuning point in the ratio band); the K1-128 verdict of 3 Dec 2026 "
+                   "stands (binarize).")
+VERDICT_V2: str = "V2 (R3n): not evaluated (model-decoder row invalid)."
+VERDICT_C0: str = "no verdict: C0 failed"
+C0_QUANTITIES: tuple[str, ...] = ("M old", "M mir", "F1", "precision", "ord recall old", "ratio")
+
+
+def merge_into(out: dict, s: dict) -> None:
+    """Add the accumulator of one shape to ``out`` (the same sums as ``f1_mir_report.add_axis``, shape by shape)."""
+    out["old"].extend(s["old"])
+    out["gt_hits"] += s["gt_hits"]
+    out["dec_hits"] += s["dec_hits"]
+    out["rays"] += s["rays"]
+    if s["thin_total"] is not None:
+        tt = np.asarray(s["thin_total"], dtype=np.int64)
+        out["thin_total"] = tt.copy() if out["thin_total"] is None else out["thin_total"] + tt
+    for name, part in s["mir"].items():
+        if part is None:
+            continue
+        cur = out["mir"][name]
+        if cur is None:
+            out["mir"][name] = {"matched": part["matched"], "dec_matched": part["dec_matched"],
+                                "thin_recalled": np.array(part["thin_recalled"], dtype=np.int64, copy=True),
+                                "n_ordinary": part["n_ordinary"], "matched_ordinary": part["matched_ordinary"]}
+        else:
+            cur["matched"] += part["matched"]
+            cur["dec_matched"] += part["dec_matched"]
+            cur["thin_recalled"] = cur["thin_recalled"] + np.asarray(part["thin_recalled"], dtype=np.int64)
+            cur["n_ordinary"] += part["n_ordinary"]
+            cur["matched_ordinary"] += part["matched_ordinary"]
+    for v in VARIANTS_R:
+        for g in GROUPS_R:
+            out["split"][v][g][0] += s["split"][v][g][0]
+            out["split"][v][g][1] += s["split"][v][g][1]
+
+
+VARIANTS_R: tuple[str, ...] = R.VARIANTS
+GROUPS_R: tuple[str, ...] = R.GROUPS
+
+
+def check_eval_dump(man: dict, name: str, target: str, data: Path) -> None:
+    """An F1 dump used for the report: complete, val, the shapes 0-199 in order, the expected target."""
+    if not man.get("complete") or man.get("split") != "val" or man.get("n_shapes") != EVAL_SHAPES:
+        raise StopCheck(f"STOP: {name} is not a complete val dump of {EVAL_SHAPES} shapes")
+    if man.get("start", 0) != 0 or man["shape_ids"] != shape_ids("val", data)[:EVAL_SHAPES]:
+        raise StopCheck(f"STOP: {name} does not hold val shapes 0-{EVAL_SHAPES - 1}")
+    if man.get("target") != target:
+        raise StopCheck(f"STOP: {name} has target {man.get('target')!r}, expected {target!r}")
+
+
+def check_mapping(tune_man: dict, eval_man: dict) -> None:
+    """The tuning dump and the F1 dump of one network: same run directory, checkpoint and iteration."""
+    for key in ("run_dir", "checkpoint", "iteration"):
+        if tune_man.get(key) != eval_man.get(key):
+            raise StopCheck(f"STOP: tuning dump and F1 dump differ in {key}: {tune_man.get(key)!r} vs {eval_man.get(key)!r}")
+
+
+def c0_values(m: dict) -> dict:
+    """The six C0 quantities of a row (``f1_mir_report.metrics``) in the layout of ``f1_mir/report.json``."""
+    return {"M old": m["old"]["M"], "M mir": m["mir"]["capped"]["M"], "F1": m["old"]["F1"],
+            "precision": m["old"]["precision"], "ord recall old": m["old"]["ord_recall"],
+            "ratio": m["old"]["dec_gt_ratio"]}
+
+
+def c0_compare(ours: dict, theirs: dict) -> dict:
+    """C0 of one row: every quantity of ``ours`` (metrics) equal to ``theirs`` (a row of f1_mir/report.json).
+    NaN equals NaN; anything else must be exactly equal."""
+    a, b = c0_values(ours), c0_values({"old": theirs["old"], "mir": theirs["mir"]})
+    q = {}
+    for k in C0_QUANTITIES:
+        x, y = a[k], b[k]
+        q[k] = {"ours": x, "f1_report": y, "pass": (x != x and y != y) or x == y}
+    return {"quantities": q, "pass": all(v["pass"] for v in q.values())}
+
+
+def verdict_section(c0_ok: bool, s_f1_in_band: dict) -> list[str]:
+    """The fixed verdict lines. Defined only when both S_F1 points are out of band; anything else is an error."""
+    if any(s_f1_in_band.values()):
+        raise StopCheck("STOP: a tuning S_F1 point is in the ratio band; the verdict text of this step is not defined")
+    if not c0_ok:
+        return [VERDICT_C0]
+    return [VERDICT_V1, VERDICT_V2]
+
+
+def _report_job(job):
+    """Worker: one shape, every row of the report (stored hits, or the S_F1 decoding of the stored fractions)."""
+    sid, specs, data = job
+    tree = from_json((data / "csg" / sid / "tree.json").read_text(encoding="utf-8"))
+    gt = [gt_hits(tree, a, GEN_CHECK_N) for a in range(3)]
+    loaded: dict[str, tuple] = {}
+    out = {}
+    for sp in specs:
+        npz = Path(sp["dir"]) / f"{sid}.npz"
+        if npz not in loaded:
+            hits, frac, _meta = load_shape(npz)
+            loaded[npz] = (hits, frac)
+        hits, frac = loaded[npz]
+        acc = R.new_acc()
+        for a in range(3):
+            if sp["source"] == "hits":
+                dec = hits[a]
+            else:
+                dec = decode_occfrac_model(np.asarray(frac[a], dtype=np.float64), sp["sigma_e"], sp["kappa"])
+            R.add_axis(acc, R.axis_result(gt[a], dec, a))
+        out[sp["name"]] = acc
+    return out
+
+
+def _fmt(x, d: int = 4) -> str:
+    if x is None:
+        return "n/a"
+    return "n/a" if x != x else f"{x:.{d}f}"
+
+
+def report_markdown(rows: list[dict], c0: dict, verdict: list[str], info: dict, c1_ok: bool) -> str:
+    L = ["# F2b evaluation report: F1 dumps (val 0-199), checks C1 and C0, model row descriptive", "",
+         "Descriptive report. No parameter is changed; the model-decoder rows are out of band in the tuning and are "
+         "not used for any verdict beyond the fixed lines below.", "",
+         f"- h5 commit: {info['h5_commit']}",
+         f"- csgbox commit: {info['csgbox_commit']}",
+         f"- Tuning used: `{info['tune_json']}`; S_F1 settings: " + ", ".join(
+             f"{k} sigma_e {v['sigma_e']:g}, kappa {v['kappa']:g}, in band {v['in_band']}"
+             for k, v in info["s_f1"].items()) + ".",
+         f"- Runtime: {info['runtime_s']:.1f} s on {info['workers']} workers.",
+         f"- Check C1: {'PASS' if c1_ok else 'FAIL'} (`c1.md`).",
+         f"- Check C0: {'PASS' if c0['pass'] else 'FAIL'} (hits_8 and binarize rows against `h5/results/f1_mir/report.json`).",
+         "", "## Verdict", ""] + [f"- {v}" for v in verdict] + [""]
+    for res in (64, 128):
+        sub = [r for r in rows if r["resolution"] == res]
+        L += [f"## {res}^2 planes", "",
+              "| row | status | M old | M mir (capped) | ord recall old | ord recall mir | F1 | precision | decoded/GT | in band |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
+        for r in sub:
+            m = r["metrics"]
+            L.append(f"| {r['name']} | {r['status']} | {_fmt(m['old']['M'], 5)} | {_fmt(m['mir']['capped']['M'], 5)} | "
+                     f"{_fmt(m['old']['ord_recall'])} | {_fmt(m['mir']['capped']['ord_recall'])} | {_fmt(m['old']['F1'])} | "
+                     f"{_fmt(m['old']['precision'])} | {_fmt(m['old']['dec_gt_ratio'])} | {r['in_band']} |")
+        L += ["", "Isolated / crowded thin features (walls and gaps, L/h < 1): features n, M old, M mir.", "",
+              "| row | group | features | M old | M mir |", "|---|---|---|---|---|"]
+        for r in sub:
+            for g in GROUPS_R:
+                o, mi = r["metrics"]["split"]["old"][g], r["metrics"]["split"]["mir"][g]
+                L.append(f"| {r['name']} | {g} | {o['n']} | {_fmt(o['M'], 5)} | {_fmt(mi['M'], 5)} |")
+        L += ["", "Sweep: M and ordinary recall against the tolerance c h (mir).", "",
+              "| row | quantity | " + " | ".join(f"c={c:.4g}" for c in MIR_SWEEP_CELLS) + " |",
+              "|---|---|" + "---|" * len(MIR_SWEEP_CELLS)]
+        for r in sub:
+            L.append(f"| {r['name']} | M | " + " | ".join(_fmt(r["metrics"]["mir"][k]["M"], 5) for k in R.SWEEP_KEYS) + " |")
+            L.append(f"| {r['name']} | ord recall | " + " | ".join(_fmt(r["metrics"]["mir"][k]["ord_recall"]) for k in R.SWEEP_KEYS) + " |")
+        L.append("")
+    L += ["## C0 detail", "", "| row | quantity | ours | f1_mir report | pass |", "|---|---|---|---|---|"]
+    for name, res_ in c0.items():
+        for q, v in res_["quantities"].items():
+            L.append(f"| {name} | {q} | {v['ours']!r} | {v['f1_report']!r} | {'PASS' if v['pass'] else 'FAIL'} |")
+    return "\n".join(L) + "\n"
+
+
+def run_report(args) -> int:
+    t0 = time.perf_counter()
+    c1_rc = run_c1(argparse.Namespace(data=args.data, workers=args.workers, out=REPORT_DIR / "c1.md"))
+    if c1_rc != 0:
+        print("STOP: check C1 failed; no report is written", file=sys.stderr)
+        return 1
+    tune = json.loads(args.tune_json.read_text(encoding="utf-8"))
+    f1 = json.loads(args.f1_report.read_text(encoding="utf-8"))
+    f1_rows = {r["dump"]: r for r in f1["rows"]}
+    specs, cases, s_f1 = [], [], {}
+    for res, hits_name, occ_name in REPORT_CASES:
+        hits_man = json.loads((F1_DUMPS_ROOT / hits_name / "manifest.json").read_text(encoding="utf-8"))
+        occ_man = json.loads((F1_DUMPS_ROOT / occ_name / "manifest.json").read_text(encoding="utf-8"))
+        check_eval_dump(hits_man, hits_name, "hits_8", args.data)
+        check_eval_dump(occ_man, occ_name, "occfrac_128", args.data)
+        tune_man = json.loads((TUNE_ROOT / occ_name / "manifest.json").read_text(encoding="utf-8"))
+        check_mapping(tune_man, occ_man)
+        sel = tune["selected"][occ_name]["S_F1"]
+        s_f1[occ_name] = {"sigma_e": sel["sigma_e"], "kappa": sel["kappa"], "in_band": sel["in_band"]}
+        names = {"hits": f"{res}^2 hits_8", "bin": f"{res}^2 occfrac_128 binarize",
+                 "model": f"{res}^2 occfrac_128 S_F1 model"}
+        specs += [
+            {"name": names["hits"], "dir": str(F1_DUMPS_ROOT / hits_name), "source": "hits", "dump": hits_name,
+             "sigma_e": None, "kappa": None, "resolution": res},
+            {"name": names["bin"], "dir": str(F1_DUMPS_ROOT / occ_name), "source": "hits", "dump": occ_name,
+             "sigma_e": None, "kappa": None, "resolution": res},
+            {"name": names["model"], "dir": str(F1_DUMPS_ROOT / occ_name), "source": "model", "dump": occ_name,
+             "sigma_e": sel["sigma_e"], "kappa": sel["kappa"], "resolution": res}]
+        cases.append((res, hits_man, occ_man, sel))
+    ids = shape_ids("val", args.data)[:EVAL_SHAPES]
+    jobs = [(sid, specs, args.data) for sid in ids]
+    with mp.Pool(args.workers) as pool:
+        results = list(pool.imap(_report_job, jobs))  # ordered: the merge follows the shape list
+    accs = {}
+    for sp in specs:
+        acc = R.new_acc()
+        for res_ in results:
+            merge_into(acc, res_[sp["name"]])
+        accs[sp["name"]] = acc
+    rows, c0 = [], {}
+    for sp in specs:
+        m = R.metrics(accs[sp["name"]])
+        ratio = m["old"]["dec_gt_ratio"]
+        in_band = bool(RATIO_BAND[0] <= ratio <= RATIO_BAND[1])
+        if sp["source"] == "model":
+            status = INVALID_NOTE if not s_f1[sp["dump"]]["in_band"] else "valid (S_F1 in band)"
+        else:
+            status = "valid (stored hits)"
+            c0[sp["name"]] = c0_compare(m, f1_rows[sp["dump"]])
+        rows.append({"name": sp["name"], "resolution": sp["resolution"], "dump": sp["dump"], "source": sp["source"],
+                     "sigma_e": sp["sigma_e"], "kappa": sp["kappa"], "status": status, "in_band": in_band,
+                     "metrics": m})
+    c0_ok = all(v["pass"] for v in c0.values())
+    verdict = verdict_section(c0_ok, {k: v["in_band"] for k, v in s_f1.items()})
+    runtime = time.perf_counter() - t0
+    info = {"h5_commit": _repo_state(H5_DIR.parent),
+            "csgbox_commit": _repo_state(Path(csgbox.__file__).resolve().parents[1]),
+            "tune_json": str(args.tune_json), "s_f1": s_f1, "runtime_s": runtime, "workers": args.workers,
+            "shape_ids": [ids[0], ids[-1]], "f1_report": str(args.f1_report)}
+    doc = _clean({"header": info, "c1": "PASS", "c0": {"pass": c0_ok, "rows": c0},
+                  "verdict": verdict, "rows": rows})
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    (args.out_dir / "report.json").write_text(json.dumps(doc, indent=1, default=float), encoding="utf-8")
+    (args.out_dir / "report.md").write_text(report_markdown(rows, c0, verdict, info, True), encoding="utf-8")
+    print((args.out_dir / "report.md").read_text(encoding="utf-8"))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -652,9 +888,15 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--workers", type=int, default=TUNE_WORKERS)
     t.add_argument("--limit", type=int, default=None, help="the first N shapes of each dump (dry run)")
     t.add_argument("--out-dir", type=Path, default=REPORT_DIR)
+    r = sub.add_parser("report", help="descriptive F1 report: C1, C0, the model row (tuning S_F1 setting)")
+    r.add_argument("--data", type=Path, default=DATA_ROOT)
+    r.add_argument("--workers", type=int, default=TUNE_WORKERS)
+    r.add_argument("--tune-json", type=Path, default=TUNE_JSON)
+    r.add_argument("--f1-report", type=Path, default=F1_REPORT_JSON)
+    r.add_argument("--out-dir", type=Path, default=REPORT_DIR)
     args = p.parse_args(argv)
     try:
-        return run_c1(args) if args.cmd == "c1" else run_tune(args)
+        return {"c1": run_c1, "tune": run_tune, "report": run_report}[args.cmd](args)
     except StopCheck as e:
         print(e, file=sys.stderr)
         return 2

@@ -315,3 +315,64 @@ def test_dump_with_wrong_shape_ids_or_incomplete_exits_2(tmp_path):
 def test_dump_without_manifest_exits_2(tmp_path):
     _val_ids(1)
     assert F.main(["tune", "--dump", str(tmp_path / "empty")]) == 2
+
+
+# ---------------------------------------------------------------- report: C0, verdict text, run_dir mapping
+
+def _fake_row(m=0.5, mir=0.4, f1=0.3, prec=0.2, ord_r=0.6, ratio=0.9) -> dict:
+    """A row of f1_mir/report.json (only the keys C0 reads)."""
+    return {"old": {"M": m, "F1": f1, "precision": prec, "ord_recall": ord_r, "dec_gt_ratio": ratio},
+            "mir": {"capped": {"M": mir}}}
+
+
+def _ours(**kw) -> dict:
+    """The metrics of a report row, as ``f1_mir_report.metrics`` lays them out."""
+    r = _fake_row(**kw)
+    return {"old": {**r["old"], "recall": 0.1}, "mir": {"capped": {"M": r["mir"]["capped"]["M"]}}}
+
+
+def test_c0_equal_rows_pass():
+    c = F.c0_compare(_ours(), _fake_row())
+    assert c["pass"] is True and all(v["pass"] for v in c["quantities"].values())
+    assert set(c["quantities"]) == set(F.C0_QUANTITIES)
+
+
+def test_c0_unequal_row_fails_on_the_differing_quantity_only():
+    c = F.c0_compare(_ours(mir=0.4000001), _fake_row())
+    assert c["pass"] is False
+    assert c["quantities"]["M mir"]["pass"] is False
+    assert all(v["pass"] for k, v in c["quantities"].items() if k != "M mir")
+
+
+def test_c0_nan_equals_nan_and_nan_against_number_fails():
+    nan = float("nan")
+    assert F.c0_compare(_ours(prec=nan), _fake_row(prec=nan))["pass"] is True
+    assert F.c0_compare(_ours(prec=nan), _fake_row(prec=0.2))["pass"] is False
+
+
+def test_verdict_text_for_the_invalid_case():
+    lines = F.verdict_section(True, {"k1_1_occfrac_128_binarize": False, "k1_128_occfrac_128_p128": False})
+    assert lines == [
+        "V1: model-decoder row invalid (no tuning point in the ratio band); the K1-128 verdict of 3 Dec 2026 stands (binarize).",
+        "V2 (R3n): not evaluated (model-decoder row invalid).",
+    ]
+
+
+def test_verdict_text_when_c0_failed():
+    assert F.verdict_section(False, {"a": False, "b": False}) == ["no verdict: C0 failed"]
+
+
+def test_verdict_is_an_error_when_a_tuning_point_is_in_band():
+    with pytest.raises(F.StopCheck):
+        F.verdict_section(True, {"a": True, "b": False})
+    with pytest.raises(F.StopCheck):
+        F.verdict_section(False, {"a": False, "b": True})
+
+
+def test_run_dir_mapping_between_tune_and_eval_dumps():
+    tune = {"run_dir": "/x/k1_1/occfrac_128", "checkpoint": "model_it120000.pt", "iteration": 120000}
+    F.check_mapping(tune, dict(tune))  # equal: no error
+    with pytest.raises(F.StopCheck):
+        F.check_mapping(tune, {**tune, "run_dir": "/x/k1_128/K1_128_occfrac_128_p128"})
+    with pytest.raises(F.StopCheck):
+        F.check_mapping(tune, {**tune, "checkpoint": "model_it100000.pt"})
