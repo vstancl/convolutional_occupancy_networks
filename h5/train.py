@@ -46,11 +46,11 @@ from _paths import add_external_paths  # noqa: E402
 add_external_paths()
 
 from data import (  # noqa: E402
-    DATA_ROOT, MIX_TARGETS, POINT_TARGETS, RAYINT_BUILDER_TARGETS, RAYINT_TARGETS, TARGETS, build_item,
+    DATA_ROOT, HEAD_A_TARGET, MIX_TARGETS, POINT_TARGETS, RAYINT_BUILDER_TARGETS, RAYINT_TARGETS, TARGETS, build_item,
     build_point_item, build_rayint_item, shape_ids,
 )
 from eval_rays import RATIO_BAND, decoding_grid, dec_gt_ratio, grid_summaries, prepare_all, prepare_fixed  # noqa: E402
-from losses import POS_WEIGHT_K2, dense_loss, hits_loss  # noqa: E402
+from losses import POS_WEIGHT_K2, dense_loss, head_a_loss, hits_loss  # noqa: E402
 from models import POINT_TARGET_NAMES, build_model  # noqa: E402
 
 CONFIG_DIR: Path = H5_DIR / "configs"
@@ -155,6 +155,14 @@ def compute_loss(model, batch: dict, target: str, cfg: dict) -> dict:
         bce = F.binary_cross_entropy_with_logits(logits, batch["occ"], reduction="none")
         return {"total": bce.sum(-1).mean()}
     out = model(batch["inputs"], batch["ray_axis"], batch["ray_origin_uv"])
+    if target == HEAD_A_TARGET:
+        d = head_a_loss(out, batch)
+        # diagnostic only (not a loss term): share of the pair positives among the pair_mask cells of the batch
+        pm = batch["pair_mask"].float()
+        pos = (batch["pair"].float() * pm).sum()
+        pair_pos_frac = (pos / pm.sum().clamp_min(1.0)).detach()
+        return {"total": d["total"], "L_sign": d["L_sign"], "L_pair": d["L_pair"], "L_off": d["L_off"],
+                "pair_pos_frac": pair_pos_frac}
     if target in HITS_TARGETS:
         pw = cfg["pos_weight"] if cfg["pos_weight"] is not None else POS_WEIGHT_K2
         pw_t = torch.as_tensor(pw, dtype=torch.float32, device=out["s_pred"].device)

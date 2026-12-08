@@ -70,6 +70,9 @@ def shape_dir(index: int) -> Path:
     return DATA_ROOT / "csg" / shape_ids("test")[index]
 
 
+# head_a (F2-2b) has its own item keys and tests (test_head_a_wiring.py); these tests cover the H5-1b targets.
+H5_1B_TARGETS = tuple(t for t in TARGETS if t != "head_a")
+
 # ---------------------------------------------------------------------------
 # a. shapes and dtypes
 # ---------------------------------------------------------------------------
@@ -83,7 +86,7 @@ EXPECTED = {
 }
 
 
-@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("target", H5_1B_TARGETS)
 def test_a_shapes_and_dtypes(target):
     ds = RayShapeDataset("test", target, n_rays=N_RAYS, n_points=N_POINTS, seed=0)
     item = ds[sample_indices()[0]]
@@ -178,7 +181,7 @@ def test_c_sampler_fraction_of_multi_hit_rays():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("target", H5_1B_TARGETS)
 def test_d_targets_equal_full_encoding_rows(target):
     ds = RayShapeDataset("test", target, n_rays=N_RAYS, n_points=N_POINTS, seed=0)
     h = cell_size(M)

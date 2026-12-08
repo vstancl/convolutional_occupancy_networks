@@ -57,6 +57,7 @@ from csgbox.tree import from_json  # noqa: E402
 
 from data import DATA_ROOT, N_AXIS, POINTCLOUD_FILE, fixed_val_rays, ray_fields, shape_ids  # noqa: E402
 from eval_points import ray_geometry, ray_protocol, network_prob_fn  # noqa: E402
+from head_a import N_CELLS_A, decode_head_a_pred  # noqa: E402
 from models import POINT_TARGET_NAMES  # noqa: E402
 from rays import subset_rays  # noqa: E402
 from slots import decode_slots  # noqa: E402
@@ -107,6 +108,9 @@ def _decode_axis(target: str, out: dict, setting: dict) -> RayHits:
     """
     thr = float(setting.get("thr", EVAL_THR))
     occ_snap = setting.get("occ_snap")
+    if target == "head_a":  # F2-2b: thresholds of the sign and pair bits; the offsets are decoded as they are
+        return decode_head_a_pred(out["sign_logits"], out["pair_logits"], out["off_raw"], N_CELLS_A,
+                                  thr_sign=setting["thr_sign"], thr_pair=setting["thr_pair"])
     if target in TARGET_K:
         K = TARGET_K[target]
         t = BOX_LO + out["s_pred"] * H
@@ -683,6 +687,8 @@ def setting_name(st: dict) -> str:
         return "binarize"
     if "occ_snap" in st:
         return "literal" if st["occ_snap"] is None else f"occ_snap={st['occ_snap']:g}"
+    if "thr_pair" in st:  # head A: the sign threshold is fixed at 0.5 and not in the name
+        return f"pair={st['thr_pair']:g}"
     if "thr" in st:
         return f"thr={st['thr']:g}"
     return "default"
@@ -692,6 +698,8 @@ def decoding_grid(target: str) -> list[dict]:
     """The decoding settings evaluated at every validation of ``target`` (one network pass serves all)."""
     if target in TARGET_K or target == "binary_128":
         return [{"thr": t} for t in MASK_THRESHOLDS]
+    if target == "head_a":  # sign threshold 0.5; the pair threshold trades extra hits against missed thin features
+        return [{"thr_sign": 0.5, "thr_pair": t} for t in MASK_THRESHOLDS]
     if target == "occfrac_128":
         return [{"occ_snap": s} for s in OCC_SNAP_GRID] + [{"occ_mode": "binarize"}]  # K1-1b: binarize last
     if target == "tsdf_128":

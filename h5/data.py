@@ -38,6 +38,7 @@ from csgbox.constants import BOX_HI, BOX_LO, GATE_TSDF_TAU_CELLS  # noqa: E402
 from csgbox.grid import cell_size  # noqa: E402
 from csgbox.ceilings import RayHits  # noqa: E402
 
+from head_a import N_CELLS_A, encode_head_a  # noqa: E402
 from rays import AXIS_LETTERS, rayhits_from_arrays, subset_rays  # noqa: E402
 from slots import encode_slots  # noqa: E402
 
@@ -52,7 +53,8 @@ N_ALL: int = 3 * N_AXIS  # rays of a shape, axes pooled
 # hits targets: K intervals per side (4K hits), see h5/slots.py
 HITS_K: dict[str, int] = {"hits_8": 2, "hits_16": 4}
 DENSE_TARGETS: tuple[str, ...] = ("occfrac_128", "tsdf_128", "binary_128")
-TARGETS: tuple[str, ...] = tuple(HITS_K) + DENSE_TARGETS
+HEAD_A_TARGET: str = "head_a"  # F2-2b: head-A targets of h5/head_a.encode_head_a (128 cells, dense ray encoding)
+TARGETS: tuple[str, ...] = tuple(HITS_K) + DENSE_TARGETS + (HEAD_A_TARGET,)
 
 # Probability that a sampled ray is drawn from all rays (else from the rays with >= 2 hits).
 P_UNIFORM: float = 0.5
@@ -146,6 +148,28 @@ def dense_values(axes, ray_axis, ray_index, target: str) -> np.ndarray:
     return y
 
 
+def head_a_targets(axes, ray_axis, ray_index) -> dict[str, np.ndarray]:
+    """Head-A targets of the sampled rays, in row order (``encode_head_a`` per axis, scattered back to the rows).
+
+    Keys: ``signs`` (n, 129) bool, ``pair``, ``pair_mask`` (n, 128) bool, ``offsets`` (n, 128, 2) float32,
+    ``offset_mask`` (n, 128, 2) bool, ``kept`` (n, 128) int8.
+    """
+    n = ray_axis.size
+    out = {
+        "signs": np.zeros((n, N_CELLS_A + 1), dtype=np.bool_),
+        "pair": np.zeros((n, N_CELLS_A), dtype=np.bool_),
+        "pair_mask": np.zeros((n, N_CELLS_A), dtype=np.bool_),
+        "offsets": np.zeros((n, N_CELLS_A, 2), dtype=np.float32),
+        "offset_mask": np.zeros((n, N_CELLS_A, 2), dtype=np.bool_),
+        "kept": np.zeros((n, N_CELLS_A), dtype=np.int8),
+    }
+    for _a, rows, sub in _per_axis(axes, ray_axis, ray_index):
+        enc = encode_head_a(sub, N_CELLS_A)
+        for k in out:
+            out[k][rows] = enc[k]
+    return out
+
+
 def informative(y: np.ndarray, target: str) -> np.ndarray:
     """Bool (n, 128): the cells that carry the information of the target (the loss is weighted on them).
 
@@ -191,6 +215,8 @@ def build_item(shape_dir: Path, rng: np.random.Generator, target: str, n_rays: i
         s, mask = hits_targets(axes, ray_axis, ray_index, HITS_K[target])
         item["hits_s"] = s
         item["hits_mask"] = mask
+    elif target == HEAD_A_TARGET:
+        item.update(head_a_targets(axes, ray_axis, ray_index))
     else:
         y = dense_values(axes, ray_axis, ray_index, target)
         item["y"] = y
@@ -228,7 +254,8 @@ class RayShapeDataset(Dataset):
     ``inputs`` (n_points, 3) float32; ``ray_axis`` (n_rays,) int64; ``ray_index`` (n_rays,) int64;
     ``ray_origin_uv`` (n_rays, 2) float32; and for ``hits_K``: ``hits_s`` (n_rays, 4K) float32 and
     ``hits_mask`` (n_rays, 2K) bool; for the dense targets: ``y`` (n_rays, 128) float32 (bool for
-    binary) and ``informative`` (n_rays, 128) bool.
+    binary) and ``informative`` (n_rays, 128) bool; for ``head_a`` the head-A targets of ``head_a_targets``
+    (``signs``, ``pair``, ``pair_mask``, ``offsets``, ``offset_mask``, ``kept``).
     """
 
     def __init__(self, split: str, target: str, n_rays: int = 1024, n_points: int = 10000,
