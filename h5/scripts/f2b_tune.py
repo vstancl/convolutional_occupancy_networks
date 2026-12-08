@@ -763,7 +763,7 @@ def _fmt(x, d: int = 4) -> str:
     return "n/a" if x != x else f"{x:.{d}f}"
 
 
-def report_markdown(rows: list[dict], c0: dict, verdict: list[str], info: dict, c1_ok: bool) -> str:
+def report_markdown(rows: list[dict], c0: dict, c0_ok: bool, verdict: list[str], info: dict, c1_ok: bool) -> str:
     L = ["# F2b evaluation report: F1 dumps (val 0-199), checks C1 and C0, model row descriptive", "",
          "Descriptive report. No parameter is changed; the model-decoder rows are out of band in the tuning and are "
          "not used for any verdict beyond the fixed lines below.", "",
@@ -774,7 +774,7 @@ def report_markdown(rows: list[dict], c0: dict, verdict: list[str], info: dict, 
              for k, v in info["s_f1"].items()) + ".",
          f"- Runtime: {info['runtime_s']:.1f} s on {info['workers']} workers.",
          f"- Check C1: {'PASS' if c1_ok else 'FAIL'} (`c1.md`).",
-         f"- Check C0: {'PASS' if c0['pass'] else 'FAIL'} (hits_8 and binarize rows against `h5/results/f1_mir/report.json`).",
+         f"- Check C0: {'PASS' if c0_ok else 'FAIL'} (hits_8 and binarize rows against `h5/results/f1_mir/report.json`).",
          "", "## Verdict", ""] + [f"- {v}" for v in verdict] + [""]
     for res in (64, 128):
         sub = [r for r in rows if r["resolution"] == res]
@@ -869,7 +869,7 @@ def run_report(args) -> int:
                   "verdict": verdict, "rows": rows})
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "report.json").write_text(json.dumps(doc, indent=1, default=float), encoding="utf-8")
-    (args.out_dir / "report.md").write_text(report_markdown(rows, c0, verdict, info, True), encoding="utf-8")
+    (args.out_dir / "report.md").write_text(report_markdown(rows, c0, c0_ok, verdict, info, True), encoding="utf-8")
     print((args.out_dir / "report.md").read_text(encoding="utf-8"))
     return 0
 
