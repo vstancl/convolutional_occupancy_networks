@@ -1,0 +1,868 @@
+{
+ "header": {
+  "h5_commit": "`b1a0b7eb18af58f6955a1976cd52743dc70c357d` (working tree NOT clean at run time)",
+  "csgbox_commit": "`529a946bc049ffc0cb8fa0a9b57be82bcb049593`",
+  "tune_json": "/home/wish/PhD/convonet/h5/results/f2b/tune.json",
+  "s_f1": {
+   "k1_1_occfrac_128_binarize": {
+    "sigma_e": 0.2,
+    "kappa": 4.0,
+    "in_band": false
+   },
+   "k1_128_occfrac_128_p128": {
+    "sigma_e": 0.2,
+    "kappa": 4.0,
+    "in_band": false
+   }
+  },
+  "runtime_s": 311.7733312550117,
+  "workers": 24,
+  "shape_ids": [
+   "10000",
+   "10199"
+  ],
+  "f1_report": "/home/wish/PhD/convonet/h5/results/f1_mir/report.json"
+ },
+ "c1": "PASS",
+ "c0": {
+  "pass": true,
+  "rows": {
+   "64^2 hits_8": {
+    "quantities": {
+     "M old": {
+      "ours": 0.03058448079012889,
+      "f1_report": 0.03058448079012889,
+      "pass": true
+     },
+     "M mir": {
+      "ours": 0.013603037264261248,
+      "f1_report": 0.013603037264261248,
+      "pass": true
+     },
+     "F1": {
+      "ours": 0.17607815063625806,
+      "f1_report": 0.17607815063625806,
+      "pass": true
+     },
+     "precision": {
+      "ours": 0.18151417038761888,
+      "f1_report": 0.18151417038761888,
+      "pass": true
+     },
+     "ord recall old": {
+      "ours": 0.19759265854636673,
+      "f1_report": 0.19759265854636673,
+      "pass": true
+     },
+     "ratio": {
+      "ours": 0.9418452610578288,
+      "f1_report": 0.9418452610578288,
+      "pass": true
+     }
+    },
+    "pass": true
+   },
+   "64^2 occfrac_128 binarize": {
+    "quantities": {
+     "M old": {
+      "ours": 0.0033825329793526556,
+      "f1_report": 0.0033825329793526556,
+      "pass": true
+     },
+     "M mir": {
+      "ours": 0.0024333878977124226,
+      "f1_report": 0.0024333878977124226,
+      "pass": true
+     },
+     "F1": {
+      "ours": 0.2096269746130005,
+      "f1_report": 0.2096269746130005,
+      "pass": true
+     },
+     "precision": {
+      "ours": 0.22029315977883263,
+      "f1_report": 0.22029315977883263,
+      "pass": true
+     },
+     "ord recall old": {
+      "ours": 0.264217360206968,
+      "f1_report": 0.264217360206968,
+      "pass": true
+     },
+     "ratio": {
+      "ours": 0.9076358207684765,
+      "f1_report": 0.9076358207684765,
+      "pass": true
+     }
+    },
+    "pass": true
+   },
+   "128^2 hits_8": {
+    "quantities": {
+     "M old": {
+      "ours": 0.04124241715614124,
+      "f1_report": 0.04124241715614124,
+      "pass": true
+     },
+     "M mir": {
+      "ours": 0.016406454186555154,
+      "f1_report": 0.016406454186555154,
+      "pass": true
+     },
+     "F1": {
+      "ours": 0.17267747796395352,
+      "f1_report": 0.17267747796395352,
+      "pass": true
+     },
+     "precision": {
+      "ours": 0.17662451335780405,
+      "f1_report": 0.17662451335780405,
+      "pass": true
+     },
+     "ord recall old": {
+      "ours": 0.18898012477820755,
+      "f1_report": 0.18898012477820755,
+      "pass": true
+     },
+     "ratio": {
+      "ours": 0.9562828649237651,
+      "f1_report": 0.9562828649237651,
+      "pass": true
+     }
+    },
+    "pass": true
+   },
+   "128^2 occfrac_128 binarize": {
+    "quantities": {
+     "M old": {
+      "ours": 0.007078696507421214,
+      "f1_report": 0.007078696507421214,
+      "pass": true
+     },
+     "M mir": {
+      "ours": 0.004632928456470006,
+      "f1_report": 0.004632928456470006,
+      "pass": true
+     },
+     "F1": {
+      "ours": 0.2790780066795097,
+      "f1_report": 0.2790780066795097,
+      "pass": true
+     },
+     "precision": {
+      "ours": 0.28117163269827206,
+      "f1_report": 0.28117163269827206,
+      "pass": true
+     },
+     "ord recall old": {
+      "ours": 0.36765606827613867,
+      "f1_report": 0.36765606827613867,
+      "pass": true
+     },
+     "ratio": {
+      "ours": 0.9852179118029172,
+      "f1_report": 0.9852179118029172,
+      "pass": true
+     }
+    },
+    "pass": true
+   }
+  }
+ },
+ "verdict": [
+  "V1: model-decoder row invalid (no tuning point in the ratio band); the K1-128 verdict of 3 Dec 2026 stands (binarize).",
+  "V2 (R3n): not evaluated (model-decoder row invalid)."
+ ],
+ "rows": [
+  {
+   "name": "64^2 hits_8",
+   "resolution": 64,
+   "dump": "k1_1_hits_8",
+   "source": "hits",
+   "sigma_e": null,
+   "kappa": null,
+   "status": "valid (stored hits)",
+   "in_band": true,
+   "metrics": {
+    "old": {
+     "M": 0.03058448079012889,
+     "F1": 0.17607815063625806,
+     "precision": 0.18151417038761888,
+     "recall": 0.17095826119442212,
+     "ord_recall": 0.19759265854636673,
+     "ord_median": 0.006219421634147765,
+     "dec_gt_ratio": 0.9418452610578288,
+     "gt_hits": 10996146,
+     "dec_hits": 10356668
+    },
+    "mir": {
+     "capped": {
+      "M": 0.013603037264261248,
+      "ord_recall": 0.19759693341965015,
+      "recall": 0.1646770604901026,
+      "precision": 0.17484513358929726,
+      "population": 726970
+     },
+     "0.0625": {
+      "M": 0.002341224534712574,
+      "ord_recall": 0.05468297673320062,
+      "recall": 0.04713696962553971,
+      "precision": 0.050047467003866496,
+      "population": 726970
+     },
+     "0.125": {
+      "M": 0.009371776001760732,
+      "ord_recall": 0.10860943448502873,
+      "recall": 0.09378976961564534,
+      "precision": 0.09958086905943109,
+      "population": 726970
+     },
+     "0.25": {
+      "M": 0.03554341994855358,
+      "ord_recall": 0.21119129764045697,
+      "recall": 0.18304558706295823,
+      "precision": 0.1943478346510673,
+      "population": 726970
+     },
+     "0.5": {
+      "M": 0.11024939130913243,
+      "ord_recall": 0.3840956278466314,
+      "recall": 0.33580792761391126,
+      "precision": 0.35654256755164887,
+      "population": 726970
+     },
+     "1.0": {
+      "M": 0.2590890958361418,
+      "ord_recall": 0.6033878103591401,
+      "recall": 0.538575970162637,
+      "precision": 0.571830631241631,
+      "population": 726970
+     }
+    },
+    "split": {
+     "old": {
+      "all": {
+       "n": 726970,
+       "recalled": 22234,
+       "M": 0.03058448079012889
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 2660,
+       "M": 0.009430617599092393
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 19574,
+       "M": 0.04399541480299386
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 5611,
+       "M": 0.052308724957349416
+      }
+     },
+     "mir": {
+      "all": {
+       "n": 726970,
+       "recalled": 9889,
+       "M": 0.013603037264261248
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 1432,
+       "M": 0.005076933985676806
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 8457,
+       "M": 0.01900833876514351
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 830,
+       "M": 0.007737701250151491
+      }
+     }
+    },
+    "population": 726970,
+    "n_shapes": 200
+   }
+  },
+  {
+   "name": "64^2 occfrac_128 binarize",
+   "resolution": 64,
+   "dump": "k1_1_occfrac_128_binarize",
+   "source": "hits",
+   "sigma_e": null,
+   "kappa": null,
+   "status": "valid (stored hits)",
+   "in_band": true,
+   "metrics": {
+    "old": {
+     "M": 0.0033825329793526556,
+     "F1": 0.2096269746130005,
+     "precision": 0.22029315977883263,
+     "recall": 0.1999459628855419,
+     "ord_recall": 0.264217360206968,
+     "ord_median": 0.004940262207658599,
+     "dec_gt_ratio": 0.9076358207684765,
+     "gt_hits": 10996146,
+     "dec_hits": 9980496
+    },
+    "mir": {
+     "capped": {
+      "M": 0.0024333878977124226,
+      "ord_recall": 0.264217360206968,
+      "recall": 0.19688980120853253,
+      "precision": 0.21692599245568556,
+      "population": 726970
+     },
+     "0.0625": {
+      "M": 0.000243476347029451,
+      "ord_recall": 0.0774763339007337,
+      "recall": 0.05819147908730932,
+      "precision": 0.06411324647592664,
+      "population": 726970
+     },
+     "0.125": {
+      "M": 0.001039932872057994,
+      "ord_recall": 0.1515222155813253,
+      "recall": 0.11402676901525316,
+      "precision": 0.12563052978529324,
+      "population": 726970
+     },
+     "0.25": {
+      "M": 0.003843349794351899,
+      "ord_recall": 0.2802620283579063,
+      "recall": 0.21234512528298552,
+      "precision": 0.23395410408460662,
+      "population": 726970
+     },
+     "0.5": {
+      "M": 0.013992324304991952,
+      "ord_recall": 0.4606786468209237,
+      "recall": 0.3546398892848458,
+      "precision": 0.39072927838456123,
+      "population": 726970
+     },
+     "1.0": {
+      "M": 0.0382161574755492,
+      "ord_recall": 0.6541739729149373,
+      "recall": 0.5165475249237323,
+      "precision": 0.5691131983821245,
+      "population": 726970
+     }
+    },
+    "split": {
+     "old": {
+      "all": {
+       "n": 726970,
+       "recalled": 2459,
+       "M": 0.0033825329793526556
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 1232,
+       "M": 0.004367864993263844
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 1227,
+       "M": 0.002757861140455373
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 6,
+       "M": 5.593518976013126e-05
+      }
+     },
+     "mir": {
+      "all": {
+       "n": 726970,
+       "recalled": 1769,
+       "M": 0.0024333878977124226
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 809,
+       "M": 0.0028681840743104304
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 960,
+       "M": 0.002157739767593446
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 2,
+       "M": 1.8645063253377086e-05
+      }
+     }
+    },
+    "population": 726970,
+    "n_shapes": 200
+   }
+  },
+  {
+   "name": "64^2 occfrac_128 S_F1 model",
+   "resolution": 64,
+   "dump": "k1_1_occfrac_128_binarize",
+   "source": "model",
+   "sigma_e": 0.2,
+   "kappa": 4.0,
+   "status": "out of band in tuning: invalid (F2b rule), descriptive only",
+   "in_band": false,
+   "metrics": {
+    "old": {
+     "M": 0.0,
+     "F1": 0.2142865167658078,
+     "precision": 0.2567716536833087,
+     "recall": 0.18386451034753448,
+     "ord_recall": 0.253003432456067,
+     "ord_median": 0.005232991146814947,
+     "dec_gt_ratio": 0.7160623367496212,
+     "gt_hits": 10996146,
+     "dec_hits": 7873926
+    },
+    "mir": {
+     "capped": {
+      "M": 0.0,
+      "ord_recall": 0.253003432456067,
+      "recall": 0.181861081146067,
+      "precision": 0.2539738117935068,
+      "population": 726970
+     },
+     "0.0625": {
+      "M": 0.0,
+      "ord_recall": 0.07384870315039459,
+      "recall": 0.0534270825432838,
+      "precision": 0.07461233443138784,
+      "population": 726970
+     },
+     "0.125": {
+      "M": 0.0,
+      "ord_recall": 0.14470085371891264,
+      "recall": 0.10478707721778158,
+      "precision": 0.1463379259596801,
+      "population": 726970
+     },
+     "0.25": {
+      "M": 1.3755725820872938e-06,
+      "ord_recall": 0.2686187430216033,
+      "recall": 0.1953429865336455,
+      "precision": 0.2728016493931998,
+      "population": 726970
+     },
+     "0.5": {
+      "M": 4.126717746261882e-06,
+      "ord_recall": 0.4448761769594483,
+      "recall": 0.3262061998813039,
+      "precision": 0.45555558942260826,
+      "population": 726970
+     },
+     "1.0": {
+      "M": 0.00018570229858178467,
+      "ord_recall": 0.6344362150165077,
+      "recall": 0.4710255756880638,
+      "precision": 0.6577996796007481,
+      "population": 726970
+     }
+    },
+    "split": {
+     "old": {
+      "all": {
+       "n": 726970,
+       "recalled": 0,
+       "M": 0.0
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 0,
+       "M": 0.0
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 0,
+       "M": 0.0
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 0,
+       "M": 0.0
+      }
+     },
+     "mir": {
+      "all": {
+       "n": 726970,
+       "recalled": 0,
+       "M": 0.0
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 0,
+       "M": 0.0
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 0,
+       "M": 0.0
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 0,
+       "M": 0.0
+      }
+     }
+    },
+    "population": 726970,
+    "n_shapes": 200
+   }
+  },
+  {
+   "name": "128^2 hits_8",
+   "resolution": 128,
+   "dump": "k1_128_hits_8_p128",
+   "source": "hits",
+   "sigma_e": null,
+   "kappa": null,
+   "status": "valid (stored hits)",
+   "in_band": true,
+   "metrics": {
+    "old": {
+     "M": 0.04124241715614124,
+     "F1": 0.17267747796395352,
+     "precision": 0.17662451335780405,
+     "recall": 0.16890299564956668,
+     "ord_recall": 0.18898012477820755,
+     "ord_median": 0.006625978159041462,
+     "dec_gt_ratio": 0.9562828649237651,
+     "gt_hits": 10996146,
+     "dec_hits": 10515426
+    },
+    "mir": {
+     "capped": {
+      "M": 0.016406454186555154,
+      "ord_recall": 0.18898653708813265,
+      "recall": 0.1616294472627046,
+      "precision": 0.16901844965672336,
+      "population": 726970
+     },
+     "0.0625": {
+      "M": 0.0031858261001141727,
+      "ord_recall": 0.05239378208993745,
+      "recall": 0.04677393333991746,
+      "precision": 0.048912236175690835,
+      "population": 726970
+     },
+     "0.125": {
+      "M": 0.01273367539238208,
+      "ord_recall": 0.10399925082845708,
+      "recall": 0.09286144436423452,
+      "precision": 0.09710666976306999,
+      "population": 726970
+     },
+     "0.25": {
+      "M": 0.04875854574466622,
+      "ord_recall": 0.20198081597178155,
+      "recall": 0.18099996125915388,
+      "precision": 0.18927450014863878,
+      "population": 726970
+     },
+     "0.5": {
+      "M": 0.15061281758531989,
+      "ord_recall": 0.36725476454665906,
+      "recall": 0.3319990476663369,
+      "precision": 0.34717661462312605,
+      "population": 726970
+     },
+     "1.0": {
+      "M": 0.32638898441476266,
+      "ord_recall": 0.5816600989472858,
+      "recall": 0.5346289509069814,
+      "precision": 0.5590698845676818,
+      "population": 726970
+     }
+    },
+    "split": {
+     "old": {
+      "all": {
+       "n": 726970,
+       "recalled": 29982,
+       "M": 0.04124241715614124
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 5201,
+       "M": 0.01843933914769907
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 24781,
+       "M": 0.05569890539659707
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 8055,
+       "M": 0.07509299225297622
+      }
+     },
+     "mir": {
+      "all": {
+       "n": 726970,
+       "recalled": 11927,
+       "M": 0.016406454186555154
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 2698,
+       "M": 0.009565340707650855
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 9229,
+       "M": 0.02074352116158324
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 1112,
+       "M": 0.01036665516887766
+      }
+     }
+    },
+    "population": 726970,
+    "n_shapes": 200
+   }
+  },
+  {
+   "name": "128^2 occfrac_128 binarize",
+   "resolution": 128,
+   "dump": "k1_128_occfrac_128_p128",
+   "source": "hits",
+   "sigma_e": null,
+   "kappa": null,
+   "status": "valid (stored hits)",
+   "in_band": true,
+   "metrics": {
+    "old": {
+     "M": 0.007078696507421214,
+     "F1": 0.2790780066795097,
+     "precision": 0.28117163269827206,
+     "recall": 0.2770153288252084,
+     "ord_recall": 0.36765606827613867,
+     "ord_median": 0.0032081155328236364,
+     "dec_gt_ratio": 0.9852179118029172,
+     "gt_hits": 10996146,
+     "dec_hits": 10833600
+    },
+    "mir": {
+     "capped": {
+      "M": 0.004632928456470006,
+      "ord_recall": 0.36765620186592873,
+      "recall": 0.27345062533727726,
+      "precision": 0.2775534448382809,
+      "population": 726970
+     },
+     "0.0625": {
+      "M": 0.00053372216184987,
+      "ord_recall": 0.11518552549280606,
+      "recall": 0.08570802897669784,
+      "precision": 0.08699398168660463,
+      "population": 726970
+     },
+     "0.125": {
+      "M": 0.002214671857160543,
+      "ord_recall": 0.22061512220393228,
+      "recall": 0.1646874277587802,
+      "precision": 0.16715837763993502,
+      "population": 726970
+     },
+     "0.25": {
+      "M": 0.008067733193941978,
+      "ord_recall": 0.38719090328339656,
+      "recall": 0.2922744023224137,
+      "precision": 0.29665965145473344,
+      "population": 726970
+     },
+     "0.5": {
+      "M": 0.02595843019656932,
+      "ord_recall": 0.5826996946938937,
+      "recall": 0.45030031431012285,
+      "precision": 0.4570565647614828,
+      "population": 726970
+     },
+     "1.0": {
+      "M": 0.06571110224631002,
+      "ord_recall": 0.7520776552106296,
+      "recall": 0.6011479840300411,
+      "precision": 0.6101675343376163,
+      "population": 726970
+     }
+    },
+    "split": {
+     "old": {
+      "all": {
+       "n": 726970,
+       "recalled": 5146,
+       "M": 0.007078696507421214
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 3044,
+       "M": 0.010792030064525279
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 2102,
+       "M": 0.004724551032793149
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 54,
+       "M": 0.0005034167078411813
+      }
+     },
+     "mir": {
+      "all": {
+       "n": 726970,
+       "recalled": 3368,
+       "M": 0.004632928456470006
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 1854,
+       "M": 0.0065730695596681555
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 1514,
+       "M": 0.0034029354251421634
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 1,
+       "M": 9.322531626688543e-06
+      }
+     }
+    },
+    "population": 726970,
+    "n_shapes": 200
+   }
+  },
+  {
+   "name": "128^2 occfrac_128 S_F1 model",
+   "resolution": 128,
+   "dump": "k1_128_occfrac_128_p128",
+   "source": "model",
+   "sigma_e": 0.2,
+   "kappa": 4.0,
+   "status": "out of band in tuning: invalid (F2b rule), descriptive only",
+   "in_band": false,
+   "metrics": {
+    "old": {
+     "M": 1.3755725820872938e-06,
+     "F1": 0.2897284787320236,
+     "precision": 0.34051304637899177,
+     "recall": 0.25212606307700897,
+     "ord_recall": 0.3493493242093288,
+     "ord_median": 0.0034773627693170145,
+     "dec_gt_ratio": 0.7404299651896219,
+     "gt_hits": 10996146,
+     "dec_hits": 8141876
+    },
+    "mir": {
+     "capped": {
+      "M": 0.0,
+      "ord_recall": 0.3493493242093288,
+      "recall": 0.2500451521833195,
+      "precision": 0.33770263757394486,
+      "population": 726970
+     },
+     "0.0625": {
+      "M": 0.0,
+      "ord_recall": 0.10950595556643274,
+      "recall": 0.07845075902047863,
+      "precision": 0.10595297693062385,
+      "population": 726970
+     },
+     "0.125": {
+      "M": 0.0,
+      "ord_recall": 0.20975280278059133,
+      "recall": 0.15059849150784285,
+      "precision": 0.20339329658177058,
+      "population": 726970
+     },
+     "0.25": {
+      "M": 2.7511451641745876e-06,
+      "ord_recall": 0.36799672224090996,
+      "recall": 0.26582195252773105,
+      "precision": 0.3590102575868264,
+      "population": 726970
+     },
+     "0.5": {
+      "M": 3.576488713426964e-05,
+      "ord_recall": 0.5591804106069225,
+      "recall": 0.4086108896698898,
+      "precision": 0.5518562306770577,
+      "population": 726970
+     },
+     "1.0": {
+      "M": 0.0005034595650439495,
+      "ord_recall": 0.7282838441049898,
+      "recall": 0.5402109066212835,
+      "precision": 0.7295908215747821,
+      "population": 726970
+     }
+    },
+    "split": {
+     "old": {
+      "all": {
+       "n": 726970,
+       "recalled": 1,
+       "M": 1.3755725820872938e-06
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 1,
+       "M": 3.545344962064809e-06
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 0,
+       "M": 0.0
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 0,
+       "M": 0.0
+      }
+     },
+     "mir": {
+      "all": {
+       "n": 726970,
+       "recalled": 0,
+       "M": 0.0
+      },
+      "isolated": {
+       "n": 282060,
+       "recalled": 0,
+       "M": 0.0
+      },
+      "crowded": {
+       "n": 444910,
+       "recalled": 0,
+       "M": 0.0
+      },
+      "crowded_ge3": {
+       "n": 107267,
+       "recalled": 0,
+       "M": 0.0
+      }
+     }
+    },
+    "population": 726970,
+    "n_shapes": 200
+   }
+  }
+ ]
+}
