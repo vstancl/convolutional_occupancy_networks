@@ -58,7 +58,7 @@ from eval_rays import H, N_SMALL_BINS, RATIO_BAND, thin_endpoints  # noqa: E402
 from data import DATA_ROOT, shape_ids  # noqa: E402
 import csgbox  # noqa: E402
 from csgbox.ceilings import RayHits, decode_occfrac_model, evaluate_axis, evaluate_axis_mir, gt_hits, match, occ_fraction  # noqa: E402
-from csgbox.constants import F1_TUNE_SHAPES, F1_TUNE_SPLIT, GATE_HIT_DELTA, GEN_CHECK_N  # noqa: E402
+from csgbox.constants import F1_TUNE_SHAPES, F1_TUNE_SPLIT, GATE_HIT_DELTA, GEN_CHECK_N, MIR_SWEEP_CELLS  # noqa: E402
 from csgbox.thin import CLASSES  # noqa: E402
 from csgbox.tree import from_json  # noqa: E402
 from dump_decoded import load_shape  # noqa: E402
