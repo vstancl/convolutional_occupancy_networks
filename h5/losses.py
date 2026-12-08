@@ -131,11 +131,18 @@ W_PAIR_A: float = 1.0
 W_OFF_A: float = 1.0
 
 
+def informative_boundaries(kept):
+    """Mask (..., 127) of the boundaries ``z_1 .. z_127`` that are informative for head A: ``z_k`` is informative iff
+    one of its adjacent cells ``k - 1`` and ``k`` keeps a crossing (``kept > 0``). Accepts torch tensors or arrays."""
+    return (kept[..., :-1] > 0) | (kept[..., 1:] > 0)
+
+
 def head_a_loss(out: dict, tgt: dict) -> dict[str, torch.Tensor]:
     """Loss of head A (``h5/models.HeadAHead``) against the targets of ``h5/head_a.encode_head_a`` (torch arrays).
 
     - ``L_sign``: BCE with logits on the boundaries ``z_1 .. z_127`` (``signs[..., 1:128]``), weighted as ``dense_loss``:
-      0.5 * mean over the boundaries of cells with ``kept > 0`` + 0.5 * mean over the others.
+      0.5 * mean over the informative boundaries (``informative_boundaries``: a neighbouring cell keeps a crossing)
+      + 0.5 * mean over the others.
     - ``L_pair``: focal loss (gamma ``FOCAL_GAMMA_A``) on the cells with ``pair_mask``, target ``pair``; mean over those.
     - ``L_off``: L1 between ``offsets_from_raw(off_raw)`` and ``offsets``, in cell units, on ``offset_mask``; mean over
       the masked slots.
@@ -145,7 +152,7 @@ def head_a_loss(out: dict, tgt: dict) -> dict[str, torch.Tensor]:
     """
     lg_s = out["sign_logits"][..., 1:128]
     y_s = tgt["signs"][..., 1:128].to(lg_s.dtype)
-    inf_s = (tgt["kept"][..., 1:128] > 0).to(lg_s.dtype)
+    inf_s = informative_boundaries(tgt["kept"]).to(lg_s.dtype)
     bce_s = F.binary_cross_entropy_with_logits(lg_s, y_s, reduction="none")
     l_sign = 0.5 * _masked_mean(bce_s, inf_s) + 0.5 * _masked_mean(bce_s, 1.0 - inf_s)
 

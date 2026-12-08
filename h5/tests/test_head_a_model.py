@@ -30,7 +30,7 @@ from csgbox.grid import cell_size  # noqa: E402
 
 import data  # noqa: E402
 from head_a import decode_head_a_pred, encode_head_a, offsets_from_raw, parity_capped  # noqa: E402
-from losses import FOCAL_GAMMA_A, head_a_loss  # noqa: E402
+from losses import FOCAL_GAMMA_A, head_a_loss, informative_boundaries  # noqa: E402
 from models import H5RayModel, PLANES, TARGET_KIND, TRUNK_HIDDEN, n_params  # noqa: E402
 
 N = 128
@@ -266,3 +266,54 @@ def test_all_masks_empty_including_informative_gives_zero_pair_and_offset():
     assert loss["L_off"].item() == 0.0 and loss["L_pair"].item() == 0.0
     loss["total"].backward()
     assert all(v.grad is not None for v in out.values())
+
+
+# ------------------------------------------------------------------ informative boundaries (F2-2a)
+
+def kept_one_ray(cells: dict[int, int]) -> np.ndarray:
+    """``kept`` (1, N) int8 with the given {cell: count} entries."""
+    kept = np.zeros((1, N), dtype=np.int8)
+    for c, k in cells.items():
+        kept[0, c] = k
+    return kept
+
+
+def test_single_crossing_makes_both_adjacent_boundaries_informative():
+    for c in (1, 40, 126):
+        inf = informative_boundaries(kept_one_ray({c: 1}))[0]
+        assert inf.shape == (N - 1,)
+        assert set(np.flatnonzero(inf) + 1) == {c, c + 1}  # boundary index k = 1..127 is entry k - 1
+
+
+def test_thin_wall_in_one_cell_makes_both_adjacent_boundaries_informative():
+    c = 50
+    inf = informative_boundaries(kept_one_ray({c: 2}))[0]
+    assert set(np.flatnonzero(inf) + 1) == {c, c + 1}
+
+
+def test_two_crossings_in_adjacent_cells_give_three_boundaries():
+    c = 60
+    inf = informative_boundaries(kept_one_ray({c: 1, c + 1: 1}))[0]
+    assert set(np.flatnonzero(inf) + 1) == {c, c + 1, c + 2}
+
+
+def test_no_crossing_gives_no_informative_boundary_and_edges_are_handled():
+    assert not informative_boundaries(kept_one_ray({})).any()
+    assert set(np.flatnonzero(informative_boundaries(kept_one_ray({0: 1}))[0]) + 1) == {1}  # cell 0 -> z_1 only
+    assert set(np.flatnonzero(informative_boundaries(kept_one_ray({127: 1}))[0]) + 1) == {127}  # cell 127 -> z_127
+
+
+def test_informative_boundaries_accepts_torch():
+    kept = torch.zeros(2, 3, N, dtype=torch.int8)
+    kept[1, 2, 30] = 2
+    inf = informative_boundaries(kept)
+    assert inf.shape == (2, 3, N - 1) and inf.dtype == torch.bool
+    assert inf[1, 2].nonzero().flatten().tolist() == [29, 30]  # boundaries z_30 and z_31 (indices 29, 30)
+
+
+def test_share_of_informative_boundaries_on_real_x_rays():
+    # Printed, not asserted (F2-2a): the share of z_1..z_127 that are informative on the x-rays of the first train shape.
+    _hits, enc = real_x_rays()
+    inf = informative_boundaries(enc["kept"])
+    print(f"\ninformative boundaries among z_1..z_127 (x-rays, first train shape): {inf.mean():.4%} "
+          f"({int(inf.sum())} of {inf.size})")
