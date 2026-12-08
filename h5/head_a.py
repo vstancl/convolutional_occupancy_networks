@@ -16,12 +16,14 @@ Rules (see ``h5/docs/f2-1.md``):
 - a cell with more than ``CAP_A`` hits keeps its first ``k`` hits by ``t``, with ``k = CAP_A`` if the count is even
   and ``k = 1`` if it is odd (the parity rule), so the kept hits agree with the boundary signs.
 
-Importing this module calls ``_paths.add_external_paths()`` (csgbox on sys.path).
+Importing this module calls ``_paths.add_external_paths()`` (csgbox on sys.path) and imports torch (for
+``offsets_from_raw``, which takes torch tensors or numpy arrays).
 """
 
 from __future__ import annotations
 
 import numpy as np
+import torch
 
 from _paths import add_external_paths
 
@@ -142,3 +144,46 @@ def parity_capped(hits: RayHits, n_cells: int) -> RayHits:
     keep = rank < _keep_limit(count)
     t32 = hits.t.astype(np.float32).astype(np.float64)
     return _csr_from(hits.ray_of()[keep], t32[keep], hits.enter[keep], hits.n_rays)
+
+
+def _sigmoid(x):
+    """Sigmoid for a torch tensor (``torch.sigmoid``) or an array (numerically stable, no overflow warnings)."""
+    if isinstance(x, torch.Tensor):
+        return torch.sigmoid(x)
+    x = np.asarray(x)
+    with np.errstate(over="ignore"):
+        e = np.exp(-np.abs(x))
+    return np.where(x >= 0, 1.0 / (1.0 + e), e / (1.0 + e))
+
+
+def offsets_from_raw(off_raw):
+    """Offsets ``(..., 2)`` in cell units from raw values ``(..., 2)`` (torch tensor or numpy array, same type out).
+
+    ``o1 = sigmoid(a)``, ``o2 = o1 + (1 - o1) sigmoid(b)``, so ``0 <= o1 <= o2 <= 1`` for every finite input.
+    """
+    a, b = off_raw[..., 0], off_raw[..., 1]
+    o1 = _sigmoid(a)
+    o2 = o1 + (1.0 - o1) * _sigmoid(b)
+    if isinstance(off_raw, torch.Tensor):
+        return torch.stack([o1, o2], dim=-1)
+    return np.stack([o1, o2], axis=-1)
+
+
+def decode_head_a_pred(sign_logits: np.ndarray, pair_logits: np.ndarray, off_raw: np.ndarray, n_cells: int,
+                       thr_sign: float = 0.5, thr_pair: float = 0.5) -> RayHits:
+    """Hits from the head-A predictions of ``R`` rays (numpy inputs), thresholded and decoded by ``decode_head_a``.
+
+    ``sign_logits`` (R, n) are the logits of the boundaries ``z_0 .. z_{n-1}``; the boundary ``z_0`` is ignored and
+    ``z_n`` is always outside, so ``signs`` has n + 1 entries. ``pair_logits`` (R, n), ``off_raw`` (R, n, 2).
+    """
+    n = int(n_cells)
+    sign_logits = np.asarray(sign_logits)
+    R = sign_logits.shape[0]
+    if sign_logits.shape != (R, n) or np.shape(pair_logits) != (R, n) or np.shape(off_raw) != (R, n, CAP_A):
+        raise ValueError("sign_logits and pair_logits (R, n) and off_raw (R, n, 2) are required")
+    inside = _sigmoid(sign_logits[:, 1:]) > thr_sign  # boundaries z_1 .. z_{n-1}
+    outside = np.zeros((R, 1), dtype=bool)
+    signs = np.concatenate([outside, inside, outside], axis=1)  # (R, n + 1)
+    pair = _sigmoid(np.asarray(pair_logits)) > thr_pair
+    offsets = offsets_from_raw(np.asarray(off_raw))
+    return decode_head_a(signs, pair, offsets, n)

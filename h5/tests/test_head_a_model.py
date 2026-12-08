@@ -1,0 +1,268 @@
+"""Tests of head A as a model and loss (F2-2): HeadAHead, offsets_from_raw, decode_head_a_pred, head_a_loss.
+
+CPU, a few seconds. The perfect-prediction tests use the rays of the x axis of the first train shape (read-only,
+~/PhD/data/csgbox/v1):
+
+    cd ~/PhD/convonet && PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest h5/tests/test_head_a_model.py -q -s
+"""
+
+from __future__ import annotations
+
+import sys
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+H5_DIR = Path(__file__).resolve().parents[1]
+if str(H5_DIR) not in sys.path:
+    sys.path.insert(0, str(H5_DIR))
+
+from _paths import add_external_paths  # noqa: E402
+
+add_external_paths()
+
+from csgbox.ceilings import RayHits  # noqa: E402
+from csgbox.constants import BOX_LO  # noqa: E402
+from csgbox.grid import cell_size  # noqa: E402
+
+import data  # noqa: E402
+from head_a import decode_head_a_pred, encode_head_a, offsets_from_raw, parity_capped  # noqa: E402
+from losses import FOCAL_GAMMA_A, head_a_loss  # noqa: E402
+from models import H5RayModel, PLANES, TARGET_KIND, TRUNK_HIDDEN, n_params  # noqa: E402
+
+N = 128
+H = cell_size(N)
+
+# Tolerance of the perfect-prediction round trip, in units of h. The error sources are: the clip of the offsets to
+# [1e-6, 1 - 1e-6] before the inverse (<= 1e-6 cell units = 1e-6 h), the float32 raw values (negligible), and
+# parity_capped's float32 rounding of t (<= half a float32 ulp of t, about 4e-6 h for |t| <= 0.55). 1e-5 h covers
+# these with a margin of about 2.5 over the last one.
+TOL_H: float = 1e-5
+CLIP: float = 1e-6
+
+
+def logit(p: np.ndarray) -> np.ndarray:
+    return np.log(p) - np.log1p(-p)
+
+
+def perfect_raw(off: np.ndarray) -> np.ndarray:
+    """Raw offsets (..., 2) with ``offsets_from_raw(raw) ~= off`` (float64 inverse, clipped as in the spec)."""
+    o1 = np.clip(off[..., 0].astype(np.float64), CLIP, 1 - CLIP)
+    o2 = np.clip(np.maximum(off[..., 1].astype(np.float64), o1), CLIP, 1 - CLIP)
+    s = np.clip((o2 - o1) / (1 - o1), CLIP, 1 - CLIP)
+    return np.stack([logit(o1), logit(s)], axis=-1)
+
+
+@lru_cache(maxsize=1)
+def real_x_rays():
+    """Head-A targets of all x-rays of the first train shape (numpy), and the hits they were made from."""
+    sid = data.shape_ids("train")[0]
+    hits = data.read_shape_axes(data.DATA_ROOT / "csg" / sid)[0]
+    return hits, encode_head_a(hits, N)
+
+
+def perfect_logits(enc: dict, R: int | None = None):
+    """Sign, pair logits (+-20) and raw offsets of perfect predictions for the targets ``enc``."""
+    sl = np.where(enc["signs"][:, :N], 20.0, -20.0).astype(np.float32)  # sign_logits[c] for boundary z_c
+    pl = np.where(enc["pair"], 20.0, -20.0).astype(np.float32)
+    raw = perfect_raw(enc["offsets"]).astype(np.float32)
+    if R is not None:
+        sl, pl, raw = sl[:R], pl[:R], raw[:R]
+    return sl, pl, raw
+
+
+def assert_hits_close(dec: RayHits, ref: RayHits, tol_h: float = TOL_H) -> float:
+    """Same counts and enter flags; |dt| <= tol_h * h (plus the float32 rounding of the reference's t)."""
+    assert np.array_equal(dec.offsets, ref.offsets), "hit counts per ray differ"
+    assert np.array_equal(dec.enter, ref.enter), "enter flags differ"
+    if dec.t.size == 0:
+        return 0.0
+    err = np.abs(dec.t - ref.t)
+    tol = tol_h * H + np.spacing(np.abs(ref.t).astype(np.float32)).astype(np.float64)
+    assert np.all(err <= tol), f"max |dt| = {np.max(err) / H:.3g} h"
+    return float(np.max(err) / H)
+
+
+def torch_targets(enc: dict) -> dict:
+    return {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in enc.items()}
+
+
+def random_outputs(B: int, R: int, gen: torch.Generator, scale: float = 3.0, requires_grad: bool = True) -> dict:
+    out = {
+        "sign_logits": (torch.randn(B, R, N, generator=gen) * scale),
+        "pair_logits": (torch.randn(B, R, N, generator=gen) * scale),
+        "off_raw": (torch.randn(B, R, N, 2, generator=gen) * scale),
+    }
+    if requires_grad:
+        for v in out.values():
+            v.requires_grad_(True)
+    return out
+
+
+# ------------------------------------------------------------------ shapes and parameters
+
+def test_target_kind_registered():
+    assert TARGET_KIND["head_a"] == ("head_a", 0)
+
+
+def test_model_shapes_and_head_parameters():
+    gen = torch.Generator().manual_seed(0)
+    B, R, Npts = 2, 16, 300
+    inputs = (torch.rand(B, Npts, 3, generator=gen) - 0.5).float()
+    ray_axis = torch.randint(0, 3, (B, R), generator=gen)
+    uv = ((torch.rand(B, R, 2, generator=gen) - 0.5) * 1.1).float()
+    model = H5RayModel("head_a")
+    out = model(inputs, ray_axis, uv)
+    assert out["sign_logits"].shape == (B, R, N)
+    assert out["pair_logits"].shape == (B, R, N)
+    assert out["off_raw"].shape == (B, R, N, 2)
+    assert n_params(model.head) == 8 * (TRUNK_HIDDEN + 1) == 264
+    small = H5RayModel("head_a", {"hidden": 16})
+    assert n_params(small.head) == 8 * (16 + 1)
+
+
+def test_head_a_trunk_is_the_k1_trunk():
+    # The trunk is the one of the dense baselines: same modules, same parameter count.
+    assert n_params(H5RayModel("head_a").trunk) == n_params(H5RayModel("occfrac_128").trunk)
+
+
+# ------------------------------------------------------------------ offsets_from_raw
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_offsets_ordered_and_in_unit_interval_numpy(dtype):
+    rng = np.random.default_rng(0)
+    raw = np.concatenate([rng.normal(size=(5000, 2)) * 3,
+                          rng.normal(size=(500, 2)) * 1e4]).astype(dtype)  # large values included
+    off = offsets_from_raw(raw)
+    assert off.shape == raw.shape
+    assert np.all(off >= 0) and np.all(off <= 1)
+    assert np.all(off[..., 0] <= off[..., 1])
+
+
+def test_offsets_ordered_and_in_unit_interval_torch_matches_numpy():
+    rng = np.random.default_rng(1)
+    raw = np.concatenate([rng.normal(size=(5000, 2)) * 3, rng.normal(size=(500, 2)) * 1e4])
+    off_t = offsets_from_raw(torch.from_numpy(raw)).numpy()
+    off_n = offsets_from_raw(raw)
+    assert np.all(off_t >= 0) and np.all(off_t <= 1)
+    assert np.all(off_t[..., 0] <= off_t[..., 1])
+    np.testing.assert_allclose(off_t, off_n, atol=1e-12)
+
+
+# ------------------------------------------------------------------ perfect predictions
+
+def test_perfect_predictions_decode_to_parity_capped():
+    hits, enc = real_x_rays()
+    sl, pl, raw = perfect_logits(enc)
+    dec = decode_head_a_pred(sl, pl, raw, N)
+    ref = parity_capped(hits, N)
+    err_h = assert_hits_close(dec, ref)
+    print(f"\nperfect predictions, x axis of the first train shape: {hits.n_rays} rays, {ref.t.size} hits, "
+          f"max |dt| = {err_h:.3g} h (tolerance {TOL_H} h)")
+
+
+def test_perfect_predictions_with_model_dtype_rays_subset():
+    # The first 1000 rays in float32 raw values (the model's dtype) round-trip the same way.
+    hits, enc = real_x_rays()
+    sl, pl, raw = perfect_logits(enc, R=1000)
+    dec = decode_head_a_pred(sl, pl, raw.astype(np.float32), N)
+    sub = RayHits(offsets=hits.offsets[:1001], t=hits.t[: hits.offsets[1000]],
+                  enter=hits.enter[: hits.offsets[1000]])
+    assert_hits_close(dec, parity_capped(sub, N))
+
+
+def test_thresholds_are_applied():
+    # A sign logit of exactly 0 is outside at threshold 0.5 (sigmoid 0.5 is not > 0.5); a lower threshold flips it.
+    R = 1
+    sl = np.full((R, N), -20.0, dtype=np.float32)
+    sl[0, 10] = 0.0
+    pl = np.full((R, N), -20.0, dtype=np.float32)
+    raw = np.zeros((R, N, 2), dtype=np.float32)
+    assert decode_head_a_pred(sl, pl, raw, N, thr_sign=0.5).t.size == 0
+    dec = decode_head_a_pred(sl, pl, raw, N, thr_sign=0.4)
+    # boundary z_10 inside, the others outside: cells 9 and 10 change sign. Offsets are o1 = sigmoid(0) = 0.5, so
+    # the enter is at z_9 + h/2 and the exit at z_10 + h/2 (the cell 9 hit is the enter, as the sign goes up).
+    assert dec.t.size == 2 and np.array_equal(dec.enter, [True, False])
+    np.testing.assert_allclose(dec.t, [BOX_LO + 9.5 * H, BOX_LO + 10.5 * H], atol=1e-12, rtol=0)
+
+
+# ------------------------------------------------------------------ head_a_loss
+
+def test_loss_finite_with_finite_gradients_on_random_outputs():
+    gen = torch.Generator().manual_seed(2)
+    hits, enc = real_x_rays()
+    tgt = torch_targets({k: v[:32].reshape(2, 16, *v.shape[1:]) for k, v in enc.items()})
+    out = random_outputs(2, 16, gen)
+    loss = head_a_loss(out, tgt)
+    assert set(loss) == {"total", "L_sign", "L_pair", "L_off"}
+    for k, v in loss.items():
+        assert torch.isfinite(v), k
+    loss["total"].backward()
+    for k, v in out.items():
+        assert v.grad is not None and torch.isfinite(v.grad).all(), k
+
+
+def test_loss_small_at_perfect_predictions():
+    hits, enc = real_x_rays()
+    tgt = torch_targets({k: v[:32].reshape(2, 16, *v.shape[1:]) for k, v in enc.items()})
+    sl, pl, raw = perfect_logits(enc, R=32)
+    out = {"sign_logits": torch.from_numpy(sl.reshape(2, 16, N)).requires_grad_(),
+           "pair_logits": torch.from_numpy(pl.reshape(2, 16, N)).requires_grad_(),
+           "off_raw": torch.from_numpy(raw.reshape(2, 16, N, 2)).requires_grad_()}
+    loss = head_a_loss(out, tgt)
+    print(f"\nperfect predictions: L_sign {loss['L_sign'].item():.3g}, L_pair {loss['L_pair'].item():.3g}, "
+          f"L_off {loss['L_off'].item():.3g}")
+    assert loss["L_off"].item() <= 2 * CLIP  # L1 in cell units, clip error only
+    assert loss["L_sign"].item() < 1e-6  # BCE at logits +-20
+    assert loss["L_pair"].item() < 1e-6  # focal at logits +-20
+    loss["total"].backward()
+    assert torch.isfinite(out["off_raw"].grad).all()
+
+
+def test_pair_term_matches_focal_formula():
+    # logit 0 and target 1 on every cell: p = 0.5, focal = (1 - 0.5)^2 * log 2 = log(2) / 4.
+    B, R = 1, 2
+    out = {"sign_logits": torch.zeros(B, R, N, requires_grad=True),
+           "pair_logits": torch.zeros(B, R, N, requires_grad=True),
+           "off_raw": torch.zeros(B, R, N, 2, requires_grad=True)}
+    tgt = {"signs": torch.zeros(B, R, N + 1, dtype=torch.bool), "kept": torch.zeros(B, R, N, dtype=torch.int8),
+           "pair": torch.ones(B, R, N, dtype=torch.bool), "pair_mask": torch.ones(B, R, N, dtype=torch.bool),
+           "offsets": torch.zeros(B, R, N, 2), "offset_mask": torch.zeros(B, R, N, 2, dtype=torch.bool)}
+    assert FOCAL_GAMMA_A == 2.0
+    loss = head_a_loss(out, tgt)
+    np.testing.assert_allclose(loss["L_pair"].item(), np.log(2.0) / 4.0, rtol=1e-6)
+
+
+def test_empty_masks_give_zero_terms_with_gradient():
+    gen = torch.Generator().manual_seed(3)
+    B, R = 2, 16
+    out = random_outputs(B, R, gen)
+    tgt = {"signs": torch.zeros(B, R, N + 1, dtype=torch.bool), "kept": torch.zeros(B, R, N, dtype=torch.int8),
+           "pair": torch.zeros(B, R, N, dtype=torch.bool), "pair_mask": torch.zeros(B, R, N, dtype=torch.bool),
+           "offsets": torch.zeros(B, R, N, 2), "offset_mask": torch.zeros(B, R, N, 2, dtype=torch.bool)}
+    loss = head_a_loss(out, tgt)
+    assert torch.isfinite(loss["total"])
+    # No cell is informative, so the sign term is only its 0.5 "other" part: the mean BCE over the 127 boundaries.
+    # The pair and offset terms are exactly zero, with a gradient.
+    for k, key in (("L_pair", "pair_logits"), ("L_off", "off_raw")):
+        assert loss[k].item() == 0.0
+        gi = torch.autograd.grad(loss[k], out[key])[0]
+        assert gi is not None and torch.all(gi == 0)
+    g_sign = torch.autograd.grad(loss["L_sign"], out["sign_logits"])[0]
+    assert torch.isfinite(g_sign).all() and g_sign.abs().sum() > 0
+
+
+def test_all_masks_empty_including_informative_gives_zero_pair_and_offset():
+    # Every mask empty and the sign term's 0.5 "informative" part empty too: the loss has no mask-weighted terms left.
+    gen = torch.Generator().manual_seed(4)
+    out = random_outputs(1, 4, gen)
+    tgt = {"signs": torch.zeros(1, 4, N + 1, dtype=torch.bool), "kept": torch.zeros(1, 4, N, dtype=torch.int8),
+           "pair": torch.zeros(1, 4, N, dtype=torch.bool), "pair_mask": torch.zeros(1, 4, N, dtype=torch.bool),
+           "offsets": torch.zeros(1, 4, N, 2), "offset_mask": torch.zeros(1, 4, N, 2, dtype=torch.bool)}
+    loss = head_a_loss(out, tgt)
+    assert loss["L_off"].item() == 0.0 and loss["L_pair"].item() == 0.0
+    loss["total"].backward()
+    assert all(v.grad is not None for v in out.values())

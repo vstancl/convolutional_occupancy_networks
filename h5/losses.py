@@ -19,6 +19,8 @@ add_external_paths()
 from csgbox.constants import GATE_TSDF_TAU_CELLS  # noqa: E402
 from csgbox.grid import cell_size  # noqa: E402
 
+from head_a import offsets_from_raw  # noqa: E402
+
 # Upper bound on every per-slot positive weight of the mask BCE. Rare slots (deep intervals) have
 # weights of about 12 to 31 at K = 4; the cap keeps a single slot from dominating the mask loss.
 POS_WEIGHT_CAP: float = 10.0
@@ -119,3 +121,43 @@ def dense_loss(logits: torch.Tensor, y: torch.Tensor, informative: torch.Tensor,
         floor = total.detach() * 0.0
     return {"total": total, "informative": l_inf, "other": l_oth, "entropy_floor": floor,
             "excess": total - floor}
+
+
+# Head A (F2-2): weights of the three terms and the focal exponent of the pair term. Weights are 1 (project choice);
+# gamma = 2 is the focal-loss value of Lin et al. (2017). No alpha.
+FOCAL_GAMMA_A: float = 2.0
+W_SIGN_A: float = 1.0
+W_PAIR_A: float = 1.0
+W_OFF_A: float = 1.0
+
+
+def head_a_loss(out: dict, tgt: dict) -> dict[str, torch.Tensor]:
+    """Loss of head A (``h5/models.HeadAHead``) against the targets of ``h5/head_a.encode_head_a`` (torch arrays).
+
+    - ``L_sign``: BCE with logits on the boundaries ``z_1 .. z_127`` (``signs[..., 1:128]``), weighted as ``dense_loss``:
+      0.5 * mean over the boundaries of cells with ``kept > 0`` + 0.5 * mean over the others.
+    - ``L_pair``: focal loss (gamma ``FOCAL_GAMMA_A``) on the cells with ``pair_mask``, target ``pair``; mean over those.
+    - ``L_off``: L1 between ``offsets_from_raw(off_raw)`` and ``offsets``, in cell units, on ``offset_mask``; mean over
+      the masked slots.
+
+    ``total = W_SIGN_A L_sign + W_PAIR_A L_pair + W_OFF_A L_off``. An empty set gives a zero term with a gradient.
+    Returns ``{"total", "L_sign", "L_pair", "L_off"}``.
+    """
+    lg_s = out["sign_logits"][..., 1:128]
+    y_s = tgt["signs"][..., 1:128].to(lg_s.dtype)
+    inf_s = (tgt["kept"][..., 1:128] > 0).to(lg_s.dtype)
+    bce_s = F.binary_cross_entropy_with_logits(lg_s, y_s, reduction="none")
+    l_sign = 0.5 * _masked_mean(bce_s, inf_s) + 0.5 * _masked_mean(bce_s, 1.0 - inf_s)
+
+    lg_p = out["pair_logits"]
+    bce_p = F.binary_cross_entropy_with_logits(lg_p, tgt["pair"].to(lg_p.dtype), reduction="none")
+    p_t = torch.exp(-bce_p)
+    focal = (1.0 - p_t) ** FOCAL_GAMMA_A * bce_p
+    l_pair = _masked_mean(focal, tgt["pair_mask"].to(lg_p.dtype))
+
+    off = offsets_from_raw(out["off_raw"])
+    l1 = (off - tgt["offsets"].to(off.dtype)).abs()
+    l_off = _masked_mean(l1, tgt["offset_mask"].to(off.dtype))
+
+    total = W_SIGN_A * l_sign + W_PAIR_A * l_pair + W_OFF_A * l_off
+    return {"total": total, "L_sign": l_sign, "L_pair": l_pair, "L_off": l_off}

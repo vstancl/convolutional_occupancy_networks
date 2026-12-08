@@ -17,6 +17,7 @@ Outputs (dict):
 - hits targets: ``s_pred`` (B, R, 4K) float32 in cell units, ``mask_logits`` (B, R, 2K).
   Slot order as in ``h5/slots.py``: ``s`` follows the t order, ``mask_logits`` the mask order.
 - dense targets: ``logits`` (B, R, 128); cell ``2m + i`` is channel ``i`` of sample ``m``.
+- ``head_a`` (F2-2): ``sign_logits``, ``pair_logits`` (B, R, 128), ``off_raw`` (B, R, 128, 2); see ``HeadAHead``.
 
 The ConvONet modules are used as they are: ``LocalPoolPointnet`` for the encoder and
 ``LocalDecoder.sample_plane_feature`` for the plane sampling (with ConvONet's padding and sample
@@ -78,6 +79,7 @@ TARGET_KIND: dict[str, tuple[str, int]] = {
     "occfrac_128": ("dense", 0),
     "tsdf_128": ("dense", 0),
     "binary_128": ("dense", 0),
+    "head_a": ("head_a", 0),
 }
 
 # A namespace with the two attributes LocalDecoder.sample_plane_feature reads. The function is
@@ -166,6 +168,29 @@ class DenseHead(nn.Module):
         B, R, C, S = x.shape
         y = self.conv(x.reshape(B * R, C, S))  # (B*R, 2, S)
         return y.permute(0, 2, 1).reshape(B, R, 2 * S)
+
+
+class HeadAHead(nn.Module):
+    """Head A (F2-2): ``Conv1d(hidden, 8, 1)`` per trunk sample m; cells 2m and 2m+1 share the sample.
+
+    Channel ``4i + j`` of sample m is for cell ``c = 2m + i`` (i in {0, 1}): j = 0 the sign logit of the lower
+    boundary ``z_c``, j = 1 the pair logit of cell c, j = 2 and 3 the raw offsets ``a_c``, ``b_c`` (see
+    ``h5/head_a.offsets_from_raw``). Outputs (B, R, 128): ``sign_logits`` (boundary z_c, c = 0..127; z_0 is ignored by
+    the loss and the decoder), ``pair_logits``; ``off_raw`` (B, R, 128, 2).
+    """
+
+    def __init__(self, hidden: int = TRUNK_HIDDEN):
+        super().__init__()
+        self.conv = nn.Conv1d(hidden, 8, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> dict:
+        B, R, C, S = x.shape
+        y = self.conv(x.reshape(B * R, C, S))  # (B*R, 8, S)
+        y = y.permute(0, 2, 1).reshape(B, R, S, 2, 4)  # [..., i, j] = channel 4i + j of sample m
+        sign = y[..., 0].reshape(B, R, 2 * S)  # cell 2m + i
+        pair = y[..., 1].reshape(B, R, 2 * S)
+        off_raw = y[..., 2:4].reshape(B, R, 2 * S, 2)
+        return {"sign_logits": sign, "pair_logits": pair, "off_raw": off_raw}
 
 
 class HitsHead(nn.Module):
@@ -278,7 +303,12 @@ class H5RayModel(nn.Module):
             hidden = int(cfg.get("hidden", TRUNK_HIDDEN))
             self.trunk = RayTrunk(c_dim=ENC_C_DIM, hidden=hidden,
                                   dilations=tuple(cfg.get("dilations", TRUNK_DILATIONS)))
-            self.head = HitsHead(self.K, hidden=hidden) if self.kind == "hits" else DenseHead(hidden=hidden)
+            if self.kind == "hits":
+                self.head = HitsHead(self.K, hidden=hidden)
+            elif self.kind == "head_a":
+                self.head = HeadAHead(hidden=hidden)
+            else:
+                self.head = DenseHead(hidden=hidden)
 
     def encode(self, inputs: torch.Tensor) -> dict:
         """Plane features of one shape batch (run once per shape at evaluation)."""
@@ -298,6 +328,8 @@ class H5RayModel(nn.Module):
         if self.kind == "hits":
             s, mask = self.head(feats)
             return {"s_pred": s, "mask_logits": mask}
+        if self.kind == "head_a":
+            return self.head(feats)
         return {"logits": self.head(feats)}
 
 
