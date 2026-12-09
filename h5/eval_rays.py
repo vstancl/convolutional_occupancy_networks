@@ -81,6 +81,7 @@ EVAL_CHUNK_RAYS: int = 8192
 # gate is reproduced exactly on those shapes; 1e-4 differs on 5 rays. Not the default (literal rule).
 OCC_SNAP_RECOMMENDED: float = 1e-5
 MASK_THRESHOLDS: tuple[float, ...] = (0.3, 0.4, 0.5, 0.6, 0.7)  # decoding grid of hits and binary targets
+HEAD_A_SIGN_GRID: tuple[float, ...] = (0.5, 0.6, 0.7)  # F2-2g: sign thresholds of the head-A grid (pair: MASK_THRESHOLDS)
 # decoding grid of occfrac_128. H5-6 extends the H5-5 grid (1e-3, 1e-2, 0.03, 0.1) to larger snaps; 1e-3 is kept
 # so that settings selected in the pilot stay in the grid.
 OCC_SNAP_GRID: tuple[float, ...] = (1e-3, 1e-2, 0.03, 0.1, 0.2, 0.3, 0.4, 0.45)
@@ -687,7 +688,9 @@ def setting_name(st: dict) -> str:
         return "binarize"
     if "occ_snap" in st:
         return "literal" if st["occ_snap"] is None else f"occ_snap={st['occ_snap']:g}"
-    if "thr_pair" in st:  # head A: the sign threshold is fixed at 0.5 and not in the name
+    if "thr_pair" in st:  # head A: both thresholds (F2-2g)
+        if "thr_sign" in st:
+            return f"sign={st['thr_sign']:g}, pair={st['thr_pair']:g}"
         return f"pair={st['thr_pair']:g}"
     if "thr" in st:
         return f"thr={st['thr']:g}"
@@ -698,8 +701,8 @@ def decoding_grid(target: str) -> list[dict]:
     """The decoding settings evaluated at every validation of ``target`` (one network pass serves all)."""
     if target in TARGET_K or target == "binary_128":
         return [{"thr": t} for t in MASK_THRESHOLDS]
-    if target == "head_a":  # sign threshold 0.5; the pair threshold trades extra hits against missed thin features
-        return [{"thr_sign": 0.5, "thr_pair": t} for t in MASK_THRESHOLDS]
+    if target == "head_a":  # F2-2g: sign-major; the 30k run had the sign threshold at 0.5 only (ratio ~1.48, outside the band)
+        return [{"thr_sign": s, "thr_pair": t} for s in HEAD_A_SIGN_GRID for t in MASK_THRESHOLDS]
     if target == "occfrac_128":
         return [{"occ_snap": s} for s in OCC_SNAP_GRID] + [{"occ_mode": "binarize"}]  # K1-1b: binarize last
     if target == "tsdf_128":

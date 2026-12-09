@@ -124,12 +124,14 @@ def test_compute_loss_head_a_finite_and_pair_pos_frac_in_range():
 # ------------------------------------------------------------------ decoding and grid
 
 def test_decoding_grid_head_a():
-    grid = decoding_grid("head_a")
-    assert len(grid) == 5
-    assert all(s["thr_sign"] == 0.5 for s in grid)
+    grid = decoding_grid("head_a")  # F2-2g: sign-major, 3 sign thresholds x 5 pair thresholds
+    assert len(grid) == 15
+    expected = [(s, p) for s in (0.5, 0.6, 0.7) for p in (0.3, 0.4, 0.5, 0.6, 0.7)]
+    assert [(g["thr_sign"], g["thr_pair"]) for g in grid] == expected
     names = [setting_name(s) for s in grid]
-    assert len(set(names)) == 5
-    assert names[0] == "pair=0.3" and names[-1] == "pair=0.7"
+    assert len(set(names)) == 15
+    assert names[0] == "sign=0.5, pair=0.3" and names[-1] == "sign=0.7, pair=0.7"
+    assert names[5] == "sign=0.6, pair=0.3"
 
 
 def test_perfect_outputs_decode_to_parity_capped_per_axis_on_validation_rays():
@@ -162,8 +164,8 @@ def test_run_decoder_and_grid_summaries_on_a_random_head_a_model():
     dec = decode_by_axis("head_a", outs, prep.ray_axis, {"thr_sign": 0.5, "thr_pair": 0.3})
     assert [d.n_rays for d in dec] == [int((prep.ray_axis == a).sum()) for a in range(3)]
     summaries = grid_summaries(model, [prep], decoding_grid("head_a"), device="cpu")
-    assert len(summaries) == 5
-    assert len({s["setting_name"] for s in summaries}) == 5
+    assert len(summaries) == 15
+    assert len({s["setting_name"] for s in summaries}) == 15
     assert all("deltas" in s for s in summaries)
 
 
