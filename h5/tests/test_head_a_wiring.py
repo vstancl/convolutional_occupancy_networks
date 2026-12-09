@@ -107,11 +107,13 @@ def test_compute_loss_head_a_finite_and_pair_pos_frac_in_range():
     batch = default_collate([ds[0], ds[1]])
     model = H5RayModel("head_a")
     parts = train.compute_loss(model, batch, "head_a", {})
-    assert set(parts) == {"total", "L_sign", "L_pair", "L_off", "pair_pos_frac"}
+    assert set(parts) == {"total", "L_sign", "L_pair", "L_off", "pair_pos_frac", "pair_recall", "pair_pred_frac"}
     for k, v in parts.items():
         assert torch.isfinite(v).all(), k
     assert 0.0 <= float(parts["pair_pos_frac"]) <= 1.0
-    assert not parts["pair_pos_frac"].requires_grad  # diagnostic, detached
+    assert 0.0 <= float(parts["pair_recall"]) <= 1.0 and 0.0 <= float(parts["pair_pred_frac"]) <= 1.0
+    for k in ("pair_pos_frac", "pair_recall", "pair_pred_frac"):
+        assert not parts[k].requires_grad  # diagnostics, detached
     parts["total"].backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
     # the loss terms other than the total are not summed into it: total == L_sign + L_pair + L_off (weights 1)
@@ -163,3 +165,53 @@ def test_run_decoder_and_grid_summaries_on_a_random_head_a_model():
     assert len(summaries) == 5
     assert len({s["setting_name"] for s in summaries}) == 5
     assert all("deltas" in s for s in summaries)
+
+
+def test_compute_loss_head_a_pair_diagnostics_by_hand():
+    # 2 rays x 128 cells; pair_mask on cells 0..3 of both rays (8 cells). Positives: (ray 0, cell 0) and (ray 1, cell 1).
+    # Logits > 0 on (ray 0, cell 0) [positive, hit], (ray 0, cell 1) [negative, false alarm]; below 0 elsewhere.
+    # Expected: pair_pos_frac = 2/8, pair_recall = 1/2 (one of two positives predicted), pair_pred_frac = 2/8.
+    class StubModel:
+        def __call__(self, *a):
+            lg = torch.full((1, 2, 128), -1.0)
+            lg[0, 0, 0], lg[0, 0, 1] = 1.0, 1.0
+            out = {"sign_logits": torch.zeros(1, 2, 128, requires_grad=True), "pair_logits": lg.requires_grad_(),
+                   "off_raw": torch.zeros(1, 2, 128, 2, requires_grad=True)}
+            return out
+
+    pair = torch.zeros(1, 2, 128, dtype=torch.bool)
+    pair[0, 0, 0] = True
+    pair[0, 1, 1] = True
+    pmask = torch.zeros(1, 2, 128, dtype=torch.bool)
+    pmask[0, :, :4] = True
+    batch = {"inputs": None, "ray_axis": None, "ray_origin_uv": None, "signs": torch.zeros(1, 2, 129, dtype=torch.bool),
+             "kept": torch.zeros(1, 2, 128, dtype=torch.int8), "pair": pair, "pair_mask": pmask,
+             "offsets": torch.zeros(1, 2, 128, 2), "offset_mask": torch.zeros(1, 2, 128, 2, dtype=torch.bool)}
+    parts = train.compute_loss(StubModel(), batch, "head_a", {})
+    assert abs(float(parts["pair_pos_frac"]) - 2 / 8) < 1e-6
+    assert abs(float(parts["pair_recall"]) - 1 / 2) < 1e-6
+    assert abs(float(parts["pair_pred_frac"]) - 2 / 8) < 1e-6
+    for k in ("pair_pos_frac", "pair_recall", "pair_pred_frac"):
+        assert not parts[k].requires_grad
+
+
+def test_compute_loss_head_a_diagnostics_zero_without_positives_or_mask():
+    class StubModel:
+        def __call__(self, *a):
+            return {"sign_logits": torch.zeros(1, 1, 128, requires_grad=True),
+                    "pair_logits": torch.full((1, 1, 128), 3.0, requires_grad=True),
+                    "off_raw": torch.zeros(1, 1, 128, 2, requires_grad=True)}
+
+    base = {"inputs": None, "ray_axis": None, "ray_origin_uv": None,
+            "signs": torch.zeros(1, 1, 129, dtype=torch.bool), "kept": torch.zeros(1, 1, 128, dtype=torch.int8),
+            "offsets": torch.zeros(1, 1, 128, 2), "offset_mask": torch.zeros(1, 1, 128, 2, dtype=torch.bool)}
+    # no positives, mask on 4 cells with logit 3 (predicted on)
+    m = torch.zeros(1, 1, 128, dtype=torch.bool)
+    m[0, 0, :4] = True
+    parts = train.compute_loss(StubModel(), {**base, "pair": torch.zeros(1, 1, 128, dtype=torch.bool),
+                                             "pair_mask": m}, "head_a", {})
+    assert float(parts["pair_recall"]) == 0.0 and abs(float(parts["pair_pred_frac"]) - 1.0) < 1e-6
+    # empty mask: both denominators zero, both diagnostics 0
+    parts = train.compute_loss(StubModel(), {**base, "pair": torch.zeros(1, 1, 128, dtype=torch.bool),
+                                             "pair_mask": torch.zeros(1, 1, 128, dtype=torch.bool)}, "head_a", {})
+    assert float(parts["pair_recall"]) == 0.0 and float(parts["pair_pred_frac"]) == 0.0

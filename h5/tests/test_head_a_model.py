@@ -30,7 +30,7 @@ from csgbox.grid import cell_size  # noqa: E402
 
 import data  # noqa: E402
 from head_a import decode_head_a_pred, encode_head_a, offsets_from_raw, parity_capped  # noqa: E402
-from losses import FOCAL_GAMMA_A, head_a_loss, informative_boundaries  # noqa: E402
+from losses import FOCAL_ALPHA_A, FOCAL_GAMMA_A, head_a_loss, informative_boundaries  # noqa: E402
 from models import H5RayModel, PLANES, TARGET_KIND, TRUNK_HIDDEN, n_params  # noqa: E402
 
 N = 128
@@ -222,18 +222,77 @@ def test_loss_small_at_perfect_predictions():
     assert torch.isfinite(out["off_raw"].grad).all()
 
 
-def test_pair_term_matches_focal_formula():
-    # logit 0 and target 1 on every cell: p = 0.5, focal = (1 - 0.5)^2 * log 2 = log(2) / 4.
-    B, R = 1, 2
+def _pair_only_out_tgt(logits, pair, pair_mask):
+    """Head-A outputs and targets with only the pair term non-trivial (sign and offset masks empty)."""
+    B, R = logits.shape[:2]
     out = {"sign_logits": torch.zeros(B, R, N, requires_grad=True),
-           "pair_logits": torch.zeros(B, R, N, requires_grad=True),
+           "pair_logits": logits.clone().requires_grad_(),
            "off_raw": torch.zeros(B, R, N, 2, requires_grad=True)}
     tgt = {"signs": torch.zeros(B, R, N + 1, dtype=torch.bool), "kept": torch.zeros(B, R, N, dtype=torch.int8),
-           "pair": torch.ones(B, R, N, dtype=torch.bool), "pair_mask": torch.ones(B, R, N, dtype=torch.bool),
+           "pair": pair, "pair_mask": pair_mask,
            "offsets": torch.zeros(B, R, N, 2), "offset_mask": torch.zeros(B, R, N, 2, dtype=torch.bool)}
-    assert FOCAL_GAMMA_A == 2.0
+    return out, tgt
+
+
+def test_pair_term_matches_focal_formula():
+    # All 256 cells (B=1, R=2, N=128) are positives with logit 0: p = 0.5, BCE = log 2, p_t = 0.5,
+    # focal = alpha_t (1 - p_t)^2 BCE = 0.25 * 0.25 * log 2 per cell. Sum / positives (256) = log(2) / 16.
+    assert FOCAL_GAMMA_A == 2.0 and FOCAL_ALPHA_A == 0.25
+    out, tgt = _pair_only_out_tgt(torch.zeros(1, 2, N), torch.ones(1, 2, N, dtype=torch.bool),
+                                  torch.ones(1, 2, N, dtype=torch.bool))
     loss = head_a_loss(out, tgt)
-    np.testing.assert_allclose(loss["L_pair"].item(), np.log(2.0) / 4.0, rtol=1e-6)
+    np.testing.assert_allclose(loss["L_pair"].item(), np.log(2.0) / 16.0, rtol=1e-6)
+
+
+def test_pair_term_hand_computed_cells_alpha_and_normalisation():
+    # Four pair_mask cells of one ray; cell 5 is outside the mask and has a large error (must not count).
+    #   cell 0: logit  0, pair 1 : p_t = 0.5,             (1 - p_t)^2 = 0.25,        BCE = log 2,
+    #           term = 0.25 * 0.25 * log 2                 = 0.0433217
+    #   cell 1: logit  2, pair 1 : p_t = 0.8807971,       (1 - p_t)^2 = 0.0142095,   BCE = log(1 + e^-2) = 0.1269280,
+    #           term = 0.25 * 0.0142095 * 0.1269280        = 0.0004510
+    #   cell 2: logit  0, pair 0 : p_t = 0.5,             (1 - p_t)^2 = 0.25,        BCE = log 2,
+    #           term = 0.75 * 0.25 * log 2                 = 0.1299551
+    #   cell 3: logit -1, pair 0 : p_t = 0.7310586,       (1 - p_t)^2 = 0.0723293,   BCE = log(1 + e^-1) = 0.3132617,
+    #           term = 0.75 * 0.0723293 * 0.3132617        = 0.0169976
+    # Sum = 0.1907254 over 2 positives (cells 0 and 1): L_pair = 0.0953627.
+    logits = torch.zeros(1, 1, N)
+    logits[0, 0, 0], logits[0, 0, 1], logits[0, 0, 2], logits[0, 0, 3] = 0.0, 2.0, 0.0, -1.0
+    logits[0, 0, 5] = 9.0
+    pair = torch.zeros(1, 1, N, dtype=torch.bool)
+    pair[0, 0, 0] = pair[0, 0, 1] = True
+    pair[0, 0, 5] = False  # wrong label outside the mask: must not contribute
+    pmask = torch.zeros(1, 1, N, dtype=torch.bool)
+    pmask[0, 0, :4] = True
+    out, tgt = _pair_only_out_tgt(logits, pair, pmask)
+    loss = head_a_loss(out, tgt)
+    expected = (0.25 * 0.25 * np.log(2.0) + 0.25 * 0.0142095 * 0.1269280
+                + 0.75 * 0.25 * np.log(2.0) + 0.75 * 0.0723293 * 0.3132617) / 2.0
+    np.testing.assert_allclose(loss["L_pair"].item(), expected, rtol=1e-4)
+    np.testing.assert_allclose(loss["L_pair"].item(), 0.0953627, rtol=1e-4)
+    loss["L_pair"].backward()
+    assert torch.isfinite(out["pair_logits"].grad).all()
+
+
+def test_pair_term_without_positives_divides_by_one_and_keeps_gradient():
+    # No positive in the batch: the denominator is max(0, 1) = 1; the sum is over the pair_mask negatives only.
+    # Logit 0, target 0 on 3 cells: alpha_t = 0.75, (1 - p_t)^2 = 0.25, BCE = log 2: 3 * 0.75 * 0.25 * log 2.
+    logits = torch.zeros(1, 1, N)
+    pmask = torch.zeros(1, 1, N, dtype=torch.bool)
+    pmask[0, 0, :3] = True
+    out, tgt = _pair_only_out_tgt(logits, torch.zeros(1, 1, N, dtype=torch.bool), pmask)
+    loss = head_a_loss(out, tgt)
+    assert torch.isfinite(loss["L_pair"]).all()
+    np.testing.assert_allclose(loss["L_pair"].item(), 3 * 0.75 * 0.25 * np.log(2.0), rtol=1e-6)
+    loss["L_pair"].backward()
+    assert out["pair_logits"].grad is not None and torch.isfinite(out["pair_logits"].grad).all()
+    assert out["pair_logits"].grad[0, 0, :3].abs().sum() > 0
+    # empty pair_mask: zero, finite, still with a gradient
+    out2, tgt2 = _pair_only_out_tgt(logits, torch.zeros(1, 1, N, dtype=torch.bool),
+                                    torch.zeros(1, 1, N, dtype=torch.bool))
+    l2 = head_a_loss(out2, tgt2)["L_pair"]
+    assert l2.item() == 0.0
+    l2.backward()
+    assert out2["pair_logits"].grad is not None
 
 
 def test_empty_masks_give_zero_terms_with_gradient():

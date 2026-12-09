@@ -159,10 +159,18 @@ def compute_loss(model, batch: dict, target: str, cfg: dict) -> dict:
         d = head_a_loss(out, batch)
         # diagnostic only (not a loss term): share of the pair positives among the pair_mask cells of the batch
         pm = batch["pair_mask"].float()
-        pos = (batch["pair"].float() * pm).sum()
+        pair = batch["pair"].float()
+        pos = (pair * pm).sum()
         pair_pos_frac = (pos / pm.sum().clamp_min(1.0)).detach()
+        # diagnostics only (not loss terms), detached: the pair prediction at threshold 0.5 on the pair_mask cells
+        pred = (torch.sigmoid(out["pair_logits"].detach().float()) > 0.5).float()
+        hit_pos = (pred * pair * pm).sum()
+        pair_recall = (hit_pos / pos).detach() if float(pos) > 0 else pos.new_zeros(())
+        pred_mask = (pred * pm).sum()
+        pair_pred_frac = (pred_mask / pm.sum()).detach() if float(pm.sum()) > 0 else pm.new_zeros(())
         return {"total": d["total"], "L_sign": d["L_sign"], "L_pair": d["L_pair"], "L_off": d["L_off"],
-                "pair_pos_frac": pair_pos_frac}
+                "pair_pos_frac": pair_pos_frac, "pair_recall": pair_recall.detach(),
+                "pair_pred_frac": pair_pred_frac.detach()}
     if target in HITS_TARGETS:
         pw = cfg["pos_weight"] if cfg["pos_weight"] is not None else POS_WEIGHT_K2
         pw_t = torch.as_tensor(pw, dtype=torch.float32, device=out["s_pred"].device)

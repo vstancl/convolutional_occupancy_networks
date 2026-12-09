@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+from torchvision.ops import sigmoid_focal_loss
 
 from _paths import add_external_paths
 
@@ -123,9 +124,12 @@ def dense_loss(logits: torch.Tensor, y: torch.Tensor, informative: torch.Tensor,
             "excess": total - floor}
 
 
-# Head A (F2-2): weights of the three terms and the focal exponent of the pair term. Weights are 1 (project choice);
-# gamma = 2 is the focal-loss value of Lin et al. (2017). No alpha.
+# Head A (F2-2, F2-2c): weights of the three terms and the focal parameters of the pair term. Weights are 1 (project
+# choice). gamma = 2 and alpha = 0.25 are the values of the RetinaNet focal loss, Lin et al. (2017), arXiv:1708.02002,
+# section 4 (also the defaults of torchvision.ops.sigmoid_focal_loss). alpha_t = alpha for a positive, 1 - alpha for a
+# negative cell.
 FOCAL_GAMMA_A: float = 2.0
+FOCAL_ALPHA_A: float = 0.25
 W_SIGN_A: float = 1.0
 W_PAIR_A: float = 1.0
 W_OFF_A: float = 1.0
@@ -143,7 +147,9 @@ def head_a_loss(out: dict, tgt: dict) -> dict[str, torch.Tensor]:
     - ``L_sign``: BCE with logits on the boundaries ``z_1 .. z_127`` (``signs[..., 1:128]``), weighted as ``dense_loss``:
       0.5 * mean over the informative boundaries (``informative_boundaries``: a neighbouring cell keeps a crossing)
       + 0.5 * mean over the others.
-    - ``L_pair``: focal loss (gamma ``FOCAL_GAMMA_A``) on the cells with ``pair_mask``, target ``pair``; mean over those.
+    - ``L_pair``: RetinaNet focal loss (``FOCAL_ALPHA_A``, ``FOCAL_GAMMA_A``; Lin et al. 2017, section 4) on the cells
+      with ``pair_mask``, target ``pair``: the sum over those cells divided by the number of positives
+      (``pair & pair_mask``) in the batch, or by 1 if there is none.
     - ``L_off``: L1 between ``offsets_from_raw(off_raw)`` and ``offsets``, in cell units, on ``offset_mask``; mean over
       the masked slots.
 
@@ -157,10 +163,11 @@ def head_a_loss(out: dict, tgt: dict) -> dict[str, torch.Tensor]:
     l_sign = 0.5 * _masked_mean(bce_s, inf_s) + 0.5 * _masked_mean(bce_s, 1.0 - inf_s)
 
     lg_p = out["pair_logits"]
-    bce_p = F.binary_cross_entropy_with_logits(lg_p, tgt["pair"].to(lg_p.dtype), reduction="none")
-    p_t = torch.exp(-bce_p)
-    focal = (1.0 - p_t) ** FOCAL_GAMMA_A * bce_p
-    l_pair = _masked_mean(focal, tgt["pair_mask"].to(lg_p.dtype))
+    y_p = tgt["pair"].to(lg_p.dtype)
+    pm_p = tgt["pair_mask"].to(lg_p.dtype)
+    focal = sigmoid_focal_loss(lg_p, y_p, alpha=FOCAL_ALPHA_A, gamma=FOCAL_GAMMA_A, reduction="none")
+    n_pos = (y_p * pm_p).sum().clamp_min(1.0)
+    l_pair = (focal * pm_p).sum() / n_pos
 
     off = offsets_from_raw(out["off_raw"])
     l1 = (off - tgt["offsets"].to(off.dtype)).abs()
