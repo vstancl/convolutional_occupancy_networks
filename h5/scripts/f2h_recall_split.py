@@ -7,7 +7,8 @@ Shapes and rays as F2-2f (``f2f_reeval``): the first 200 of ``val.lst``, 4096 fi
 
 - head A, ``model_it{10000,20000,30000}.pt`` of ``~/PhD/data/csgbox/h5_runs/head_a_p128`` (read only), decoded at
   sign=0.6 with pair=0.3 and pair=0.5, and with the pair bit off at sign 0.5, 0.6, 0.7 (F2-2i). Extra run directories
-  (``--head-dir DIR``, or ``DIR:pair-off`` for the pair-off rows only, e.g. the w_pair = 0 run) are read only too.
+  (``--head-dir DIR``, or ``DIR:pair-off`` for the pair-off rows only, e.g. the w_pair = 0 run, or ``DIR:grid`` for
+  sign 0.5, 0.6, 0.7 x pair 0.3, 0.5 plus the three pair-off rows, F2-2j) are read only too.
 - occfrac_128_p128, ``model_it{10000,20000,30000}.pt`` of ``~/PhD/runs/k1_128/K1_128_occfrac_128_p128`` (read only),
   binarize.
 
@@ -71,6 +72,10 @@ HEAD_SETTINGS: tuple[dict, ...] = ({"thr_sign": 0.6, "thr_pair": 0.3}, {"thr_sig
 PAIR_OFF_SIGNS: tuple[float, ...] = (0.5, 0.6, 0.7)
 PAIR_OFF_THR: float = 2.0
 PAIR_OFF_SUFFIX: str = ":pair-off"
+# F2-2j: a grid of (sign, pair) thresholds for an extra run, plus the pair-off rows.
+GRID_SUFFIX: str = ":grid"
+GRID_SIGNS: tuple[float, ...] = (0.5, 0.6, 0.7)
+GRID_PAIRS: tuple[float, ...] = (0.3, 0.5)
 OCC_SETTING: dict = {"occ_mode": "binarize"}
 WALL, GAP = CLASSES.index("wall"), CLASSES.index("gap")
 DELTAS: dict[str, float] = {"0.002": DELTA, "h/2": H / 2.0, "h": H}
@@ -253,18 +258,31 @@ def pair_off_settings() -> list[dict]:
     return [{"thr_sign": s, "thr_pair": PAIR_OFF_THR, "pair_off": True} for s in PAIR_OFF_SIGNS]
 
 
-def parse_head_dir(text: str) -> tuple[Path, bool]:
-    """``DIR`` or ``DIR:pair-off`` of ``--head-dir``: the expanded directory and whether the run is pair-off only."""
-    pair_off = text.endswith(PAIR_OFF_SUFFIX)
-    path = text[: -len(PAIR_OFF_SUFFIX)] if pair_off else text
-    return Path(path).expanduser(), pair_off
+def grid_settings() -> list[dict]:
+    """The (sign, pair) grid of F2-2j: every sign of ``GRID_SIGNS`` with every pair of ``GRID_PAIRS``."""
+    return [{"thr_sign": s, "thr_pair": p} for s in GRID_SIGNS for p in GRID_PAIRS]
 
 
-def head_runs(extra: list[tuple[Path, bool]]) -> list[tuple[str, Path, list[dict]]]:
+def parse_head_dir(text: str) -> tuple[Path, str]:
+    """``DIR``, ``DIR:pair-off`` or ``DIR:grid`` of ``--head-dir``: the expanded directory and the mode
+    ``"default"``, ``"pair-off"`` or ``"grid"``."""
+    for suffix, mode in ((PAIR_OFF_SUFFIX, "pair-off"), (GRID_SUFFIX, "grid")):
+        if text.endswith(suffix):
+            return Path(text[: -len(suffix)]).expanduser(), mode
+    return Path(text).expanduser(), "default"
+
+
+def head_runs(extra: list[tuple[Path, str]]) -> list[tuple[str, Path, list[dict]]]:
     """(model name, run directory, settings) of every head-A run to evaluate."""
     runs = [("head_a_p128", HEAD_DIR, list(HEAD_SETTINGS) + pair_off_settings())]
-    for d, pair_off in extra:
-        runs.append((d.name, d, pair_off_settings() if pair_off else list(HEAD_SETTINGS)))
+    for d, mode in extra:
+        if mode == "pair-off":
+            sts = pair_off_settings()
+        elif mode == "grid":
+            sts = grid_settings() + pair_off_settings()
+        else:
+            sts = list(HEAD_SETTINGS)
+        runs.append((d.name, d, sts))
     return runs
 
 
@@ -285,10 +303,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="an extra head-A run directory (read only), named by its basename; repeatable. Without the "
                         "suffix it gets the rows of head_a_p128 (sign 0.6 with pair 0.3 and 0.5). With ':pair-off' "
                         "it gets only the pair-off rows (sign 0.5, 0.6, 0.7, pair bit disabled), e.g. the w_pair = 0 "
-                        "run. head_a_p128 always gets its two default rows plus the three pair-off rows. The 30k "
+                        "run. With ':grid' it gets sign 0.5, 0.6, 0.7 x pair 0.3, 0.5 plus the pair-off rows. "
+                        "head_a_p128 always gets its two default rows plus the three pair-off rows. The 30k "
                         "reproduction check uses head_a_p128 only.")
     args = p.parse_args(argv)
-    args.head_dir = [parse_head_dir(x) for x in args.head_dir]
+    args.head_dir = [parse_head_dir(x) for x in args.head_dir]  # (DIR, mode)
     device = torch.device(args.device)
     ids = shape_ids(SPLIT, DATA_ROOT)[:N_SHAPES]
     n = len(ids) if args.limit is None else min(args.limit, len(ids))

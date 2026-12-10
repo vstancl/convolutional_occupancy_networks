@@ -444,7 +444,13 @@ def test_pair_off_settings_of_the_eval_script():
     import f2h_recall_split as f2h
     sets = f2h.pair_off_settings()
     assert [s["thr_sign"] for s in sets] == [0.5, 0.6, 0.7] and all(s["thr_pair"] > 1 for s in sets)
-    runs = f2h.head_runs([f2h.parse_head_dir("/x/w0:pair-off"), f2h.parse_head_dir("/x/w1")])
-    assert [n for n, _, _ in runs] == ["head_a_p128", "w0", "w1"]
-    assert [len(s) for _, _, s in runs] == [5, 3, 2]
-    assert f2h.parse_head_dir("/x/w0:pair-off") == (Path("/x/w0"), True)
+    runs = f2h.head_runs([f2h.parse_head_dir("/x/w0:pair-off"), f2h.parse_head_dir("/x/w1"),
+                          f2h.parse_head_dir("/x/w2:grid")])
+    assert [n for n, _, _ in runs] == ["head_a_p128", "w0", "w1", "w2"]
+    assert [len(s) for _, _, s in runs] == [5, 3, 2, 9]
+    assert f2h.parse_head_dir("/x/w0:pair-off") == (Path("/x/w0"), "pair-off")
+    assert f2h.parse_head_dir("/x/w1") == (Path("/x/w1"), "default")
+    assert f2h.parse_head_dir("/x/w2:grid") == (Path("/x/w2"), "grid")
+    grid = [(s["thr_sign"], s["thr_pair"]) for s in runs[3][2][:6]]
+    assert grid == [(s, p) for s in (0.5, 0.6, 0.7) for p in (0.3, 0.5)]
+    assert all(s["thr_pair"] > 1 for s in runs[3][2][6:])
