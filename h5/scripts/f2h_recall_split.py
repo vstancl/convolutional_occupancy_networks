@@ -6,7 +6,8 @@
 Shapes and rays as F2-2f (``f2f_reeval``): the first 200 of ``val.lst``, 4096 fixed rays each.
 
 - head A, ``model_it{10000,20000,30000}.pt`` of ``~/PhD/data/csgbox/h5_runs/head_a_p128`` (read only), decoded at
-  sign=0.6 with pair=0.3 and pair=0.5.
+  sign=0.6 with pair=0.3 and pair=0.5, and with the pair bit off at sign 0.5, 0.6, 0.7 (F2-2i). Extra run directories
+  (``--head-dir DIR``, or ``DIR:pair-off`` for the pair-off rows only, e.g. the w_pair = 0 run) are read only too.
 - occfrac_128_p128, ``model_it{10000,20000,30000}.pt`` of ``~/PhD/runs/k1_128/K1_128_occfrac_128_p128`` (read only),
   binarize.
 
@@ -66,6 +67,10 @@ HEAD_DIR = Path("~/PhD/data/csgbox/h5_runs/head_a_p128").expanduser()
 OCC_DIR = Path("~/PhD/runs/k1_128/K1_128_occfrac_128_p128").expanduser()
 ITERS: tuple[int, ...] = (10000, 20000, 30000)
 HEAD_SETTINGS: tuple[dict, ...] = ({"thr_sign": 0.6, "thr_pair": 0.3}, {"thr_sign": 0.6, "thr_pair": 0.5})
+# F2-2i: the pair bit disabled (thr_pair above 1: sigmoid(.) > thr is never true), one row per sign threshold.
+PAIR_OFF_SIGNS: tuple[float, ...] = (0.5, 0.6, 0.7)
+PAIR_OFF_THR: float = 2.0
+PAIR_OFF_SUFFIX: str = ":pair-off"
 OCC_SETTING: dict = {"occ_mode": "binarize"}
 WALL, GAP = CLASSES.index("wall"), CLASSES.index("gap")
 DELTAS: dict[str, float] = {"0.002": DELTA, "h/2": H / 2.0, "h": H}
@@ -243,16 +248,47 @@ def to_markdown(doc: dict) -> str:
     return "\n".join(L) + "\n"
 
 
+def pair_off_settings() -> list[dict]:
+    """The pair-off decoding settings: pair bit disabled, one per sign threshold of ``PAIR_OFF_SIGNS``."""
+    return [{"thr_sign": s, "thr_pair": PAIR_OFF_THR, "pair_off": True} for s in PAIR_OFF_SIGNS]
+
+
+def parse_head_dir(text: str) -> tuple[Path, bool]:
+    """``DIR`` or ``DIR:pair-off`` of ``--head-dir``: the expanded directory and whether the run is pair-off only."""
+    pair_off = text.endswith(PAIR_OFF_SUFFIX)
+    path = text[: -len(PAIR_OFF_SUFFIX)] if pair_off else text
+    return Path(path).expanduser(), pair_off
+
+
+def head_runs(extra: list[tuple[Path, bool]]) -> list[tuple[str, Path, list[dict]]]:
+    """(model name, run directory, settings) of every head-A run to evaluate."""
+    runs = [("head_a_p128", HEAD_DIR, list(HEAD_SETTINGS) + pair_off_settings())]
+    for d, pair_off in extra:
+        runs.append((d.name, d, pair_off_settings() if pair_off else list(HEAD_SETTINGS)))
+    return runs
+
+
+def setting_name(target: str, st: dict) -> str:
+    if target == "occfrac_128":
+        return "binarize"
+    if st.get("pair_off"):
+        return f"sign={st['thr_sign']:g}, pair=off"
+    return f"sign={st['thr_sign']:g}, pair={st['thr_pair']:g}"
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     p.add_argument("--limit", type=int, default=None, help="the first n shapes only (short runs, nothing written)")
     p.add_argument("--out", type=Path, default=REPORT_DIR)
-    p.add_argument("--head-dir", type=Path, action="append", default=[],
-                   help="an extra head-A run directory (read only), evaluated like head_a_p128; named by its basename; "
-                        "repeatable. The 30k reproduction check uses head_a_p128 only.")
+    p.add_argument("--head-dir", action="append", default=[], metavar="DIR[:pair-off]",
+                   help="an extra head-A run directory (read only), named by its basename; repeatable. Without the "
+                        "suffix it gets the rows of head_a_p128 (sign 0.6 with pair 0.3 and 0.5). With ':pair-off' "
+                        "it gets only the pair-off rows (sign 0.5, 0.6, 0.7, pair bit disabled), e.g. the w_pair = 0 "
+                        "run. head_a_p128 always gets its two default rows plus the three pair-off rows. The 30k "
+                        "reproduction check uses head_a_p128 only.")
     args = p.parse_args(argv)
-    args.head_dir = [d.expanduser() for d in args.head_dir]
+    args.head_dir = [parse_head_dir(x) for x in args.head_dir]
     device = torch.device(args.device)
     ids = shape_ids(SPLIT, DATA_ROOT)[:N_SHAPES]
     n = len(ids) if args.limit is None else min(args.limit, len(ids))
@@ -260,17 +296,16 @@ def main(argv: list[str] | None = None) -> int:
     t_all = time.perf_counter()
     rows: list[dict] = []
     net_total = 0.0
-    heads = [("head_a_p128", HEAD_DIR)] + [(d.name, d) for d in args.head_dir]
     for it in ITERS:
         for model_name, base, target, settings in (
-                [(name, d, "head_a", list(HEAD_SETTINGS)) for name, d in heads]
+                [(name, d, "head_a", sts) for name, d, sts in head_runs(args.head_dir)]
                 + [("occfrac_128_p128", OCC_DIR, "occfrac_128", [OCC_SETTING])]):
             path = base / f"model_it{it}.pt"
             accs, net_s = run_checkpoint(path, target, settings, items, device)
             net_total += net_s
             for st, acc in zip(settings, accs):
-                name = "binarize" if target == "occfrac_128" else f"sign={st['thr_sign']:g}, pair={st['thr_pair']:g}"
-                rows.append({"model": model_name, "iteration": it, "setting": name, "checkpoint": path.as_posix(),
+                rows.append({"model": model_name, "iteration": it, "setting": setting_name(target, st),
+                             "checkpoint": path.as_posix(),
                              **summarize(acc)})
             print(f"{model_name} {it}: done, network {net_s:.0f} s", flush=True)
     wall = time.perf_counter() - t_all

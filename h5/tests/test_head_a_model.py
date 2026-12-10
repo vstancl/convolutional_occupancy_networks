@@ -31,6 +31,9 @@ from csgbox.grid import cell_size  # noqa: E402
 import data  # noqa: E402
 from head_a import decode_head_a_pred, encode_head_a, offsets_from_raw, parity_capped  # noqa: E402
 from losses import FOCAL_ALPHA_A, FOCAL_GAMMA_A, head_a_loss, informative_boundaries  # noqa: E402
+SCRIPTS = H5_DIR / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.append(str(SCRIPTS))
 from models import H5RayModel, PLANES, TARGET_KIND, TRUNK_HIDDEN, n_params  # noqa: E402
 
 N = 128
@@ -414,3 +417,34 @@ def test_w_pair_config_key_defaults_to_one_and_wpair0_file_sets_zero(tmp_path):
     assert w0["out_dir"].endswith("h5_runs/head_a_p128_wpair0")
     with pytest.raises(ValueError):
         train.load_config(train.CONFIG_DIR / "head_a_p128.yaml", {"out_dir": str(tmp_path / "b"), "w_pair": -1.0})
+
+
+# ------------------------------------------------------------------ pair-off decoding (F2-2i)
+
+def test_pair_off_decoding_never_makes_a_pair():
+    # thr_pair above 1 disables the pair bit: every cell has at most one decoded hit, whatever the pair logits are.
+    from csgbox.ceilings import cell_index
+    gen = torch.Generator().manual_seed(5)
+    out = random_outputs(1, 256, gen, scale=3.0, requires_grad=False)
+    sl, off = out["sign_logits"][0].numpy(), out["off_raw"][0].numpy()
+    for pair_scale in (-50.0, 0.0, 50.0):
+        pl = np.full((256, N), pair_scale, dtype=np.float32) + np.random.default_rng(6).normal(size=(256, N)).astype(np.float32)
+        dec = decode_head_a_pred(sl, pl, off, N, thr_sign=0.6, thr_pair=2.0)
+        assert dec.t.size > 0
+        for r in range(dec.n_rays):
+            cells = cell_index(dec.t[dec.offsets[r]:dec.offsets[r + 1]], N)
+            assert np.max(np.bincount(cells, minlength=N), initial=0) <= 1, f"ray {r} has a pair"
+    # the pair logits do not change the pair-off decoding at all
+    a = decode_head_a_pred(sl, np.full((256, N), -50.0), off, N, thr_sign=0.6, thr_pair=2.0)
+    b = decode_head_a_pred(sl, np.full((256, N), 50.0), off, N, thr_sign=0.6, thr_pair=2.0)
+    assert np.array_equal(a.t, b.t) and np.array_equal(a.enter, b.enter) and np.array_equal(a.offsets, b.offsets)
+
+
+def test_pair_off_settings_of_the_eval_script():
+    import f2h_recall_split as f2h
+    sets = f2h.pair_off_settings()
+    assert [s["thr_sign"] for s in sets] == [0.5, 0.6, 0.7] and all(s["thr_pair"] > 1 for s in sets)
+    runs = f2h.head_runs([f2h.parse_head_dir("/x/w0:pair-off"), f2h.parse_head_dir("/x/w1")])
+    assert [n for n, _, _ in runs] == ["head_a_p128", "w0", "w1"]
+    assert [len(s) for _, _, s in runs] == [5, 3, 2]
+    assert f2h.parse_head_dir("/x/w0:pair-off") == (Path("/x/w0"), True)
