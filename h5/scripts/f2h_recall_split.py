@@ -248,7 +248,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     p.add_argument("--limit", type=int, default=None, help="the first n shapes only (short runs, nothing written)")
     p.add_argument("--out", type=Path, default=REPORT_DIR)
+    p.add_argument("--head-dir", type=Path, action="append", default=[],
+                   help="an extra head-A run directory (read only), evaluated like head_a_p128; named by its basename; "
+                        "repeatable. The 30k reproduction check uses head_a_p128 only.")
     args = p.parse_args(argv)
+    args.head_dir = [d.expanduser() for d in args.head_dir]
     device = torch.device(args.device)
     ids = shape_ids(SPLIT, DATA_ROOT)[:N_SHAPES]
     n = len(ids) if args.limit is None else min(args.limit, len(ids))
@@ -256,10 +260,11 @@ def main(argv: list[str] | None = None) -> int:
     t_all = time.perf_counter()
     rows: list[dict] = []
     net_total = 0.0
+    heads = [("head_a_p128", HEAD_DIR)] + [(d.name, d) for d in args.head_dir]
     for it in ITERS:
         for model_name, base, target, settings in (
-                ("head_a_p128", HEAD_DIR, "head_a", list(HEAD_SETTINGS)),
-                ("occfrac_128_p128", OCC_DIR, "occfrac_128", [OCC_SETTING])):
+                [(name, d, "head_a", list(HEAD_SETTINGS)) for name, d in heads]
+                + [("occfrac_128_p128", OCC_DIR, "occfrac_128", [OCC_SETTING])]):
             path = base / f"model_it{it}.pt"
             accs, net_s = run_checkpoint(path, target, settings, items, device)
             net_total += net_s

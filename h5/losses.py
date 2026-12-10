@@ -141,7 +141,7 @@ def informative_boundaries(kept):
     return (kept[..., :-1] > 0) | (kept[..., 1:] > 0)
 
 
-def head_a_loss(out: dict, tgt: dict) -> dict[str, torch.Tensor]:
+def head_a_loss(out: dict, tgt: dict, w_pair: float = W_PAIR_A) -> dict[str, torch.Tensor]:
     """Loss of head A (``h5/models.HeadAHead``) against the targets of ``h5/head_a.encode_head_a`` (torch arrays).
 
     - ``L_sign``: BCE with logits on the boundaries ``z_1 .. z_127`` (``signs[..., 1:128]``), weighted as ``dense_loss``:
@@ -153,7 +153,9 @@ def head_a_loss(out: dict, tgt: dict) -> dict[str, torch.Tensor]:
     - ``L_off``: L1 between ``offsets_from_raw(off_raw)`` and ``offsets``, in cell units, on ``offset_mask``; mean over
       the masked slots.
 
-    ``total = W_SIGN_A L_sign + W_PAIR_A L_pair + W_OFF_A L_off``. An empty set gives a zero term with a gradient.
+    ``total = W_SIGN_A L_sign + w_pair L_pair + W_OFF_A L_off``. ``w_pair`` (F2-2i, config key ``w_pair``) defaults to
+    ``W_PAIR_A``; with ``w_pair = 0`` the pair term is still computed and returned, but adds nothing to ``total``.
+    An empty set gives a zero term with a gradient.
     Returns ``{"total", "L_sign", "L_pair", "L_off"}``.
     """
     lg_s = out["sign_logits"][..., 1:128]
@@ -173,5 +175,5 @@ def head_a_loss(out: dict, tgt: dict) -> dict[str, torch.Tensor]:
     l1 = (off - tgt["offsets"].to(off.dtype)).abs()
     l_off = _masked_mean(l1, tgt["offset_mask"].to(off.dtype))
 
-    total = W_SIGN_A * l_sign + W_PAIR_A * l_pair + W_OFF_A * l_off
+    total = W_SIGN_A * l_sign + w_pair * l_pair + W_OFF_A * l_off
     return {"total": total, "L_sign": l_sign, "L_pair": l_pair, "L_off": l_off}

@@ -50,7 +50,7 @@ from data import (  # noqa: E402
     build_point_item, build_rayint_item, shape_ids,
 )
 from eval_rays import RATIO_BAND, decoding_grid, dec_gt_ratio, grid_summaries, prepare_all, prepare_fixed  # noqa: E402
-from losses import POS_WEIGHT_K2, dense_loss, head_a_loss, hits_loss  # noqa: E402
+from losses import POS_WEIGHT_K2, W_PAIR_A, dense_loss, head_a_loss, hits_loss  # noqa: E402
 from models import POINT_TARGET_NAMES, build_model  # noqa: E402
 
 CONFIG_DIR: Path = H5_DIR / "configs"
@@ -77,6 +77,8 @@ def load_config(path: Path, overrides: dict | None = None) -> dict:
         if int(cfg[key]) <= 0:
             raise ValueError(f"{key} must be > 0")
     cfg["out_dir"] = str(Path(cfg["out_dir"]).expanduser())
+    if float(cfg["w_pair"]) < 0:
+        raise ValueError(f"w_pair must be >= 0, got {cfg['w_pair']!r}")
     for step in cfg["lr_steps"] or []:
         if len(step) != 2 or int(step[0]) <= 0 or float(step[1]) <= 0:
             raise ValueError(f"lr_steps entries are [iteration > 0, lr > 0], got {step!r}")
@@ -156,7 +158,7 @@ def compute_loss(model, batch: dict, target: str, cfg: dict) -> dict:
         return {"total": bce.sum(-1).mean()}
     out = model(batch["inputs"], batch["ray_axis"], batch["ray_origin_uv"])
     if target == HEAD_A_TARGET:
-        d = head_a_loss(out, batch)
+        d = head_a_loss(out, batch, w_pair=float(cfg.get("w_pair", W_PAIR_A)))  # no key: the module default
         # diagnostic only (not a loss term): share of the pair positives among the pair_mask cells of the batch
         pm = batch["pair_mask"].float()
         pair = batch["pair"].float()

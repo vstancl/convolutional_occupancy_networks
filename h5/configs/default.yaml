@@ -20,4 +20,5 @@ train_subset: null     # n shapes chosen with Generator(PCG64(seed)) from train.
 eval_on_train: false   # validate on the train subset with all rays (pilot overfit runs)
 lam: 1.0               # weight of the mask loss in hits_loss
 pos_weight: null       # per-slot pos_weight of the mask BCE; null = POS_WEIGHT_K2 (capped at 10 in losses.py)
+w_pair: 1.0            # head A: weight of the pair (focal) term in the total; 0 = computed and logged, not in the total
 out_dir: null          # run directory (set in each target file)

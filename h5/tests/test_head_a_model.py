@@ -376,3 +376,41 @@ def test_share_of_informative_boundaries_on_real_x_rays():
     inf = informative_boundaries(enc["kept"])
     print(f"\ninformative boundaries among z_1..z_127 (x-rays, first train shape): {inf.mean():.4%} "
           f"({int(inf.sum())} of {inf.size})")
+
+
+# ------------------------------------------------------------------ pair weight w_pair (F2-2i)
+
+def test_w_pair_one_is_bit_identical_to_default_and_total_is_the_sum_of_parts():
+    gen = torch.Generator().manual_seed(2)
+    hits, enc = real_x_rays()
+    tgt = torch_targets({k: v[:32].reshape(2, 16, *v.shape[1:]) for k, v in enc.items()})
+    out = random_outputs(2, 16, gen)
+    dflt = head_a_loss(out, tgt)
+    one = head_a_loss(out, tgt, w_pair=1.0)
+    for k in dflt:
+        assert torch.equal(dflt[k], one[k]), k
+    assert torch.equal(one["total"], one["L_sign"] + one["L_pair"] + one["L_off"])
+
+
+def test_w_pair_zero_drops_pair_from_total_but_keeps_it_computed():
+    gen = torch.Generator().manual_seed(2)
+    hits, enc = real_x_rays()
+    tgt = torch_targets({k: v[:32].reshape(2, 16, *v.shape[1:]) for k, v in enc.items()})
+    out = random_outputs(2, 16, gen)
+    zero = head_a_loss(out, tgt, w_pair=0.0)
+    assert torch.equal(zero["total"], zero["L_sign"] + zero["L_off"])
+    assert torch.isfinite(zero["L_pair"]) and zero["L_pair"].item() > 0
+    assert torch.equal(zero["L_pair"], head_a_loss(out, tgt)["L_pair"])
+    zero["total"].backward()
+    assert torch.all(out["pair_logits"].grad == 0)
+
+
+def test_w_pair_config_key_defaults_to_one_and_wpair0_file_sets_zero(tmp_path):
+    import train
+    base = train.load_config(train.CONFIG_DIR / "head_a_p128.yaml", {"out_dir": str(tmp_path / "a")})
+    assert base["w_pair"] == 1.0
+    w0 = train.load_config(train.CONFIG_DIR / "head_a_p128_wpair0.yaml")
+    assert w0["w_pair"] == 0.0 and w0["lr_steps"] == [[100000, 0.00001]]
+    assert w0["out_dir"].endswith("h5_runs/head_a_p128_wpair0")
+    with pytest.raises(ValueError):
+        train.load_config(train.CONFIG_DIR / "head_a_p128.yaml", {"out_dir": str(tmp_path / "b"), "w_pair": -1.0})
