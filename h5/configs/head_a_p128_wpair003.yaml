@@ -1,0 +1,8 @@
+# head_a: F2-2k training run, head A with a small pair term (w_pair 0.03). As head_a_p128_wpair01.yaml, with w_pair 0.03
+# in place of 0.1 and its own out_dir, so that the run differs only in w_pair (and out_dir).
+target: head_a
+model:
+  plane_resolution: 128
+w_pair: 0.03
+lr_steps: [[100000, 0.00001]]
+out_dir: ~/PhD/data/csgbox/h5_runs/head_a_p128_wpair003
