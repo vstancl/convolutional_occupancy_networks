@@ -1,0 +1,9 @@
+# occfrac_128: F5 seed run, seed 1. As occfrac_128_p128.yaml (the seed-0 run, H5-K1-128), with seed 1, its own out_dir
+# and the lr step and validation interval written out, so that the run differs only in seed (and out_dir).
+target: occfrac_128
+model:
+  plane_resolution: 128
+seed: 1
+lr_steps: [[100000, 0.00001]]
+val_every: 10000
+out_dir: ~/PhD/data/csgbox/h5_runs/occfrac_128_p128_s1

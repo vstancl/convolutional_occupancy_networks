@@ -1,0 +1,10 @@
+# head_a: F5 seed run, head A with w_pair 0.03, seed 1. As head_a_p128_wpair003.yaml (the seed-0 run), with seed 1,
+# its own out_dir and the lr step and validation interval written out, so that the run differs only in seed (and out_dir).
+target: head_a
+model:
+  plane_resolution: 128
+w_pair: 0.03
+seed: 1
+lr_steps: [[100000, 0.00001]]
+val_every: 10000
+out_dir: ~/PhD/data/csgbox/h5_runs/head_a_p128_wpair003_s1
