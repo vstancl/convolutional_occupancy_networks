@@ -2,6 +2,7 @@
 """F2-2h: where the missing ordinary-surface recall sits, sign or offset (evaluation only, no training).
 
     cd ~/PhD/convonet && .venv/bin/python h5/scripts/f2h_recall_split.py [--device cpu|cuda] [--limit n]
+        [--iters 10000,20000,30000] [--with-hits8] [--head-dir DIR[:mode]] [--out DIR]
 
 Shapes and rays as F2-2f (``f2f_reeval``): the first 200 of ``val.lst``, 4096 fixed rays each.
 
@@ -29,7 +30,13 @@ matched flags equal ``match_optimal``'s. The rest is csgbox (``_ordinary_mask``,
 Check before the table: the 30k rows of head A (ordinary recall mir and M mir at 0.002) and of occfrac must equal those of
 ``h5/results/f2f/report.json`` to 4 decimals. If not, nothing is written and the script exits with status 2.
 
-Output: ``h5/results/f2h/report.md`` and ``report.json``.
+Options (F5): ``--iters`` takes the checkpoint iterations (comma separated, default 10000,20000,30000). The check
+against F2-2f runs only when 30000 is among them; otherwise it is skipped and the report header says so.
+``--with-hits8`` adds ``hits_8_p128`` (``~/PhD/runs/k1_128/K1_128_hits_8_p128``, read only), decoded over its own grid
+``eval_rays.decoding_grid("hits_8")`` (thr 0.3 to 0.7). Every row carries an ``in_band`` flag (decoded/GT in
+``RATIO_BAND``, [0.8, 1.25]); rows outside the band stay in the table.
+
+Output: ``h5/results/f2h/report.md`` and ``report.json`` (or ``--out``).
 """
 
 from __future__ import annotations
@@ -49,7 +56,7 @@ if str(SCRIPTS) not in sys.path:
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
-from eval_rays import H, N_SMALL_BINS, decode_by_axis, prepare_fixed, run_decoder  # noqa: E402
+from eval_rays import H, N_SMALL_BINS, RATIO_BAND, decode_by_axis, decoding_grid, prepare_fixed, run_decoder  # noqa: E402
 from data import DATA_ROOT, shape_ids  # noqa: E402
 from csgbox.ceilings import (  # noqa: E402
     _group_rank,
@@ -66,7 +73,10 @@ from f2f_reeval import DELTA, N_RAYS, N_SHAPES, SPLIT  # noqa: E402
 
 HEAD_DIR = Path("~/PhD/data/csgbox/h5_runs/head_a_p128").expanduser()
 OCC_DIR = Path("~/PhD/runs/k1_128/K1_128_occfrac_128_p128").expanduser()
+HITS8_DIR = Path("~/PhD/runs/k1_128/K1_128_hits_8_p128").expanduser()
+HITS8_NAME: str = "hits_8_p128"
 ITERS: tuple[int, ...] = (10000, 20000, 30000)
+REPRODUCTION_ITER: int = 30000  # the F2-2f check runs only when this iteration is evaluated
 HEAD_SETTINGS: tuple[dict, ...] = ({"thr_sign": 0.6, "thr_pair": 0.3}, {"thr_sign": 0.6, "thr_pair": 0.5})
 # F2-2i: the pair bit disabled (thr_pair above 1: sigmoid(.) > thr is never true), one row per sign threshold.
 PAIR_OFF_SIGNS: tuple[float, ...] = (0.5, 0.6, 0.7)
@@ -165,6 +175,7 @@ def summarize(acc: dict) -> dict:
            "n_ordinary": acc["n_ord"], "M_mir_0.002": acc["small_rec"] / acc["n_small"],
            "dt_ord_h_median": float(np.median(dt)) if dt.size else float("nan"),
            "dt_ord_h_p90": float(np.percentile(dt, 90)) if dt.size else float("nan"), "n_ord_matched_h": int(dt.size)}
+    out["in_band"] = bool(RATIO_BAND[0] <= out["decoded_gt"] <= RATIO_BAND[1])
     for name in DELTAS:
         out[f"ord_recall_mir_{name}"] = acc[f"ord_{name}"] / acc["n_ord"]
         out[f"all_recall_mir_{name}"] = acc[f"all_{name}"] / acc["gt_hits"]
@@ -235,7 +246,7 @@ def fmt(x, d: int = 4) -> str:
 
 
 def to_markdown(doc: dict) -> str:
-    cols = ["model", "iteration", "setting", "decoded/GT", "ord recall 0.002", "ord recall h/2", "ord recall h",
+    cols = ["model", "iteration", "setting", "decoded/GT", "in band", "ord recall 0.002", "ord recall h/2", "ord recall h",
             "all recall 0.002", "all recall h/2", "all recall h", "M mir 0.002", "ord |dt|/h median (matched at h)",
             "ord |dt|/h p90 (matched at h)", "ordinary GT hits"]
     L = ["# F2-2h: ordinary-surface recall of head A and occfrac_128 at 10k, 20k, 30k (mir matching)", "",
@@ -243,14 +254,26 @@ def to_markdown(doc: dict) -> str:
          f"{doc['network_seconds']:.0f} s; wall time {doc['wall_seconds']:.0f} s. Tolerance per hit: "
          f"min(d, {MIR_THICKNESS_FACTOR} x local thickness), d = 0.002, h/2, h (h = {H:.6g}). "
          "ord |dt|/h: ordinary GT hits matched at h, distance to their matched decoded hit in units of h.", "",
-         "| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
+         f"Iterations: {', '.join(str(i) for i in doc['iterations'])}."]
+    if doc.get("reproduction", {}).get("skipped"):
+        L.append(f"Reproduction check against F2-2f: skipped ({doc['reproduction']['skipped']}).")
+    L += ["", "| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     for r in doc["rows"]:
         L.append(f"| {r['model']} | {r['iteration']} | {r['setting']} | {fmt(r['decoded_gt'], 3)} | "
+                 f"{'yes' if r['in_band'] else 'no'} | "
                  f"{fmt(r['ord_recall_mir_0.002'])} | {fmt(r['ord_recall_mir_h/2'])} | {fmt(r['ord_recall_mir_h'])} | "
                  f"{fmt(r['all_recall_mir_0.002'])} | {fmt(r['all_recall_mir_h/2'])} | {fmt(r['all_recall_mir_h'])} | "
                  f"{fmt(r['M_mir_0.002'])} | {fmt(r['dt_ord_h_median'], 3)} | {fmt(r['dt_ord_h_p90'], 3)} | "
                  f"{r['n_ordinary']} |")
     return "\n".join(L) + "\n"
+
+
+def parse_iters(text: str) -> tuple[int, ...]:
+    """``--iters``: comma-separated checkpoint iterations, in the given order."""
+    its = tuple(int(x) for x in text.split(",") if x.strip())
+    if not its:
+        raise argparse.ArgumentTypeError("no iterations given")
+    return its
 
 
 def pair_off_settings() -> list[dict]:
@@ -289,9 +312,20 @@ def head_runs(extra: list[tuple[Path, str]]) -> list[tuple[str, Path, list[dict]
 def setting_name(target: str, st: dict) -> str:
     if target == "occfrac_128":
         return "binarize"
+    if target == "hits_8":
+        return f"thr={st['thr']:g}"
     if st.get("pair_off"):
         return f"sign={st['thr_sign']:g}, pair=off"
     return f"sign={st['thr_sign']:g}, pair={st['thr_pair']:g}"
+
+
+def model_runs(extra: list[tuple[Path, str]], with_hits8: bool) -> list[tuple[str, Path, str, list[dict]]]:
+    """(model name, run directory, target, settings) of every checkpoint family, in table order."""
+    runs = [(name, d, "head_a", sts) for name, d, sts in head_runs(extra)]
+    runs.append(("occfrac_128_p128", OCC_DIR, "occfrac_128", [OCC_SETTING]))
+    if with_hits8:
+        runs.append((HITS8_NAME, HITS8_DIR, "hits_8", decoding_grid("hits_8")))
+    return runs
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -299,6 +333,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     p.add_argument("--limit", type=int, default=None, help="the first n shapes only (short runs, nothing written)")
     p.add_argument("--out", type=Path, default=REPORT_DIR)
+    p.add_argument("--iters", type=parse_iters, default=ITERS, metavar="N,N,...",
+                   help="checkpoint iterations, comma separated (default 10000,20000,30000)")
+    p.add_argument("--with-hits8", action="store_true",
+                   help="add hits_8_p128 (K1-128, read only), decoded over decoding_grid('hits_8')")
     p.add_argument("--head-dir", action="append", default=[], metavar="DIR[:pair-off]",
                    help="an extra head-A run directory (read only), named by its basename; repeatable. Without the "
                         "suffix it gets the rows of head_a_p128 (sign 0.6 with pair 0.3 and 0.5). With ':pair-off' "
@@ -308,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
                         "reproduction check uses head_a_p128 only.")
     args = p.parse_args(argv)
     args.head_dir = [parse_head_dir(x) for x in args.head_dir]  # (DIR, mode)
+    iters = args.iters
     device = torch.device(args.device)
     ids = shape_ids(SPLIT, DATA_ROOT)[:N_SHAPES]
     n = len(ids) if args.limit is None else min(args.limit, len(ids))
@@ -315,10 +354,8 @@ def main(argv: list[str] | None = None) -> int:
     t_all = time.perf_counter()
     rows: list[dict] = []
     net_total = 0.0
-    for it in ITERS:
-        for model_name, base, target, settings in (
-                [(name, d, "head_a", sts) for name, d, sts in head_runs(args.head_dir)]
-                + [("occfrac_128_p128", OCC_DIR, "occfrac_128", [OCC_SETTING])]):
+    for it in iters:
+        for model_name, base, target, settings in model_runs(args.head_dir, args.with_hits8):
             path = base / f"model_it{it}.pt"
             accs, net_s = run_checkpoint(path, target, settings, items, device)
             net_total += net_s
@@ -329,14 +366,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{model_name} {it}: done, network {net_s:.0f} s", flush=True)
     wall = time.perf_counter() - t_all
     doc = {"split": SPLIT, "n_shapes": n, "rays_per_shape": N_RAYS, "device": args.device, "h": H,
-           "deltas": DELTAS, "network_seconds": net_total, "wall_seconds": wall, "rows": rows}
+           "deltas": DELTAS, "iterations": list(iters), "with_hits8": args.with_hits8,
+           "network_seconds": net_total, "wall_seconds": wall, "rows": rows}
     if args.limit is not None:
         print(to_markdown(doc))
         return 0
-    check = reproduction(rows, args.device)
-    doc["reproduction"] = check
-    print("reproduction check:", json.dumps({k: v["ok"] for k, v in check["checks"].items()}), flush=True)
-    if not check["ok"]:
+    if REPRODUCTION_ITER in iters:
+        check = reproduction(rows, args.device)
+        doc["reproduction"] = check
+        print("reproduction check:", json.dumps({k: v["ok"] for k, v in check["checks"].items()}), flush=True)
+    else:
+        doc["reproduction"] = {"ok": None, "skipped": f"{REPRODUCTION_ITER} not among the iterations"}
+        print("reproduction check: skipped (no", REPRODUCTION_ITER, "iteration)", flush=True)
+    if doc["reproduction"]["ok"] is False:
         print("the 30k rows do not reproduce h5/results/f2f/report.json; no report written", file=sys.stderr)
         return 2
     args.out.mkdir(parents=True, exist_ok=True)
