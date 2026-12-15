@@ -29,11 +29,15 @@ REPORT = H5_DIR / "results" / "p2l"
 
 
 def _load_script():
+    """The script module, loaded once per process: the one in sys.modules if there is one (other test files load it
+    too; pickling needs the functions to be those of sys.modules["p2l_thin"])."""
+    if "p2l_thin" in sys.modules:
+        return sys.modules["p2l_thin"]
     if str(H5_DIR) not in sys.path:
         sys.path.insert(0, str(H5_DIR))
     spec = importlib.util.spec_from_file_location("p2l_thin", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("p2l_thin", mod)
+    sys.modules["p2l_thin"] = mod  # registered before execution, as the import system does
     spec.loader.exec_module(mod)
     return mod
 

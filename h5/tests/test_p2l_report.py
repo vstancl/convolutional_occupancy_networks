@@ -27,9 +27,12 @@ from csgbox.grid import cell_size  # noqa: E402
 
 
 def _load_script():
+    """The script module, loaded once per process: the one in sys.modules if there is one (see test_p2l_thin_script)."""
+    if "p2l_thin" in sys.modules:
+        return sys.modules["p2l_thin"]
     spec = importlib.util.spec_from_file_location("p2l_thin", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("p2l_thin", mod)
+    sys.modules["p2l_thin"] = mod
     spec.loader.exec_module(mod)
     return mod
 

@@ -11,10 +11,13 @@ noise: 0.001
 num_workers: 4
 lr: 0.001
 lr_steps: [[15000, 0.0001]]   # from iteration 15000 the learning rate is 1e-4
+train_split: val      # F3c-2: the shapes the frozen network has not seen: val positions 250 .. 999
+train_first: 250
+train_count: 750
 max_it: 20000
 log_every: 50         # training NLLs (batch) in log.jsonl
 eval_every: 2000      # NLLs on the tuning shapes in tune.jsonl (and at max_it)
-save_every: 10000     # model_it{N}.pt and model_last.pt
+save_every: 2000      # model_it{N}.pt and model_last.pt
 tune_first: 200       # tuning shapes: val positions 200 .. 249, their fixed 4096 rays (val 0 .. 199 never read)
 tune_count: 50
 tune_rays: 4096

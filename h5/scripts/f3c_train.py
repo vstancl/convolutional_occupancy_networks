@@ -52,9 +52,31 @@ DEFAULTS: dict = {
     "target": None, "checkpoint": None, "out_dir": None, "seed": 0, "batch_size": 32, "n_rays": 512,
     "n_points": 10000, "noise": 0.001, "num_workers": 4, "lr": 0.001, "lr_steps": None, "max_it": 20000,
     "log_every": 50, "eval_every": 2000, "save_every": 10000, "tune_first": 200, "tune_count": 50, "tune_rays": 4096,
-    "train_split": "train", "val_split": "val",
+    "train_split": "train", "train_first": 0, "train_count": None, "val_split": "val",
 }
 REQUIRED_TARGET: str = "head_a"
+# Training shapes must avoid val positions 0 .. 249 (evaluation 0-199, tuning 200-249) and every test split.
+RESERVED_VAL_POSITIONS: int = 250
+TEST_SPLITS: tuple[str, ...] = ("test", "test_aligned")
+
+
+def train_shape_ids(cfg: dict) -> list[str]:
+    """The training shape ids: ``train_count`` ids of ``train_split`` from position ``train_first`` (null count = to the
+    end of the split). Refuses (ValueError) any id that is a val position 0 .. 249 or in a test split."""
+    all_ids = shape_ids(cfg["train_split"], DATA_ROOT)
+    first = int(cfg["train_first"])
+    end = len(all_ids) if cfg["train_count"] is None else first + int(cfg["train_count"])
+    if not 0 <= first < end <= len(all_ids):
+        raise ValueError(f"train positions {first}..{end - 1} are outside {cfg['train_split']} ({len(all_ids)} shapes)")
+    ids = all_ids[first:end]
+    reserved = set(shape_ids(cfg["val_split"], DATA_ROOT)[:RESERVED_VAL_POSITIONS])
+    for split in TEST_SPLITS:
+        reserved |= set(shape_ids(split, DATA_ROOT))
+    overlap = [s for s in ids if s in reserved]
+    if overlap:
+        raise ValueError(f"{len(overlap)} training shapes are val positions 0-{RESERVED_VAL_POSITIONS - 1} or in a test "
+                         f"split, e.g. {overlap[:3]}; refusing to start")
+    return ids
 
 
 def load_config(path: Path, overrides: dict | None = None) -> dict:
@@ -77,6 +99,8 @@ def load_config(path: Path, overrides: dict | None = None) -> dict:
     for step in cfg["lr_steps"] or []:
         if len(step) != 2 or int(step[0]) <= 0 or float(step[1]) <= 0:
             raise ValueError(f"lr_steps entries are [iteration > 0, lr > 0], got {step!r}")
+    if int(cfg["train_first"]) < 0 or (cfg["train_count"] is not None and int(cfg["train_count"]) <= 0):
+        raise ValueError("train_first must be >= 0 and train_count null or > 0")
     return cfg
 
 
@@ -138,6 +162,7 @@ def save_all(out: Path, iteration: int, grammar, context, opt, cfg: dict, frozen
 def run(cfg: dict, resume: bool = False, device: torch.device | None = None) -> dict:
     """Train the two heads according to ``cfg``. Returns ``{"iteration", "frozen_unchanged", "peak_gib"}``."""
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    shapes = train_shape_ids(cfg)  # refuses before anything is written
     out = Path(cfg["out_dir"])
     out.mkdir(parents=True, exist_ok=True)
     log_path, tune_path = out / "log.jsonl", out / "tune.jsonl"
@@ -173,7 +198,6 @@ def run(cfg: dict, resume: bool = False, device: torch.device | None = None) -> 
     max_it, B = int(cfg["max_it"]), int(cfg["batch_size"])
     if iteration >= max_it:
         return {"iteration": iteration, "frozen_unchanged": None, "peak_gib": None}
-    shapes = shape_ids(cfg["train_split"], DATA_ROOT)
     loader = make_loader(cfg, shapes, iteration * B, max_it * B)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
