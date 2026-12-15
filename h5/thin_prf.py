@@ -80,6 +80,20 @@ def match_partners(gt: RayHits, dec: RayHits, tol: np.ndarray) -> tuple[np.ndarr
     return gt_m, dec_m, partner
 
 
+def gt_thin_recall(gt: RayHits, dec: RayHits, axis: int, tol: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per GT thin wall or gap of one axis (any length below GEN_THIN_CELLS h): ``(first hit index k, length,
+    recalled)`` with the recall rule of ``thin_prf_counts`` (both ends matched within ``tol`` to adjacent hits of one
+    decoded ray). Used for the in-cell / across split of the F2-2l report."""
+    gm, _dm, partner = match_partners(gt, dec, np.full(gt.t.size, float(tol)))
+    k, length, cls = thin_pairs(gt, axis)
+    keep = np.isin(cls.astype(np.int64), [WALL, GAP])
+    kg, lg = k[keep], length[keep]
+    dray = dec.ray_of()
+    adj = (partner[kg + 1] == partner[kg] + 1) & (partner[kg] >= 0) & (partner[kg + 1] >= 0)
+    adj &= dray[np.maximum(partner[kg], 0)] == dray[np.maximum(partner[kg + 1], 0)]
+    return kg, lg, gm[kg] & gm[kg + 1] & adj
+
+
 def _bin_of(length: np.ndarray) -> np.ndarray:
     """0 for L/h in [0, 1), 1 for [1, 2), -1 otherwise (``BIN_EDGES``)."""
     lh = np.asarray(length, dtype=np.float64) / H_CELL
