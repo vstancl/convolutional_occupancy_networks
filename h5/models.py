@@ -332,6 +332,17 @@ class H5RayModel(nn.Module):
             return self.head(feats)
         return {"logits": self.head(feats)}
 
+    def decode_with_trunk(self, planes: dict, ray_axis: torch.Tensor, ray_origin_uv: torch.Tensor) -> tuple[dict, torch.Tensor]:
+        """Head-A outputs and the trunk features ``(B, R, hidden, 64)`` of the same rays, from one trunk pass (F3c-1).
+
+        The outputs equal ``decode`` for head-A models; ``decode`` itself is unchanged.
+        """
+        if self.kind != "head_a":
+            raise ValueError(f"decode_with_trunk is for head-A models, got target {self.target!r}")
+        pts = ray_sample_points(ray_axis, ray_origin_uv).to(ray_origin_uv.device)
+        feats = self.trunk(pts, planes)
+        return self.head(feats), feats
+
 
 def n_params(module: nn.Module | None) -> int:
     """Number of parameters of a module (0 for None)."""
