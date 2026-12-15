@@ -1,0 +1,12 @@
+{
+ "head_a": {
+  "kappa": 0.25,
+  "thr_pair": 0.25
+ },
+ "occfrac_128": {
+  "occ_mode": "binarize"
+ },
+ "hits_8": {
+  "thr": 0.8
+ }
+}
