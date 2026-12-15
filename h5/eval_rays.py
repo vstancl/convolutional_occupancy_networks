@@ -28,6 +28,7 @@ from _paths import add_external_paths
 add_external_paths()
 
 from occ_binarize import decode_occfrac_binarize  # noqa: E402
+from ray_decode import decode_head_a_ray, decode_occfrac_ray  # noqa: E402
 
 from csgbox.ceilings import (  # noqa: E402
     RayHits,
@@ -106,9 +107,18 @@ def _decode_axis(target: str, out: dict, setting: dict) -> RayHits:
 
     ``setting`` may hold ``thr`` (hits and binary: the probability threshold) and ``occ_snap``
     (occfrac: the snapping, None for the literal rule). Missing keys take the defaults.
+    ``kappa`` (F2-2l) selects the ray decoders of ``ray_decode``: head A with ``thr_pair``, occfrac with
+    ``occ_mode`` "binarize".
     """
     thr = float(setting.get("thr", EVAL_THR))
     occ_snap = setting.get("occ_snap")
+    if "kappa" in setting:
+        if target == "head_a":
+            return decode_head_a_ray(out["sign_logits"], out["pair_logits"], out["off_raw"], N_CELLS_A,
+                                     kappa=setting["kappa"], thr_pair=setting["thr_pair"])
+        if target == "occfrac_128" and setting.get("occ_mode") == "binarize":
+            return decode_occfrac_ray(_sigmoid(out["logits"]), setting["kappa"])
+        raise ValueError(f"kappa is not defined for target {target!r} with {setting!r}")
     if target == "head_a":  # F2-2b: thresholds of the sign and pair bits; the offsets are decoded as they are
         return decode_head_a_pred(out["sign_logits"], out["pair_logits"], out["off_raw"], N_CELLS_A,
                                   thr_sign=setting["thr_sign"], thr_pair=setting["thr_pair"])
@@ -684,6 +694,10 @@ def _diag_markdown(summary: dict, deltas) -> list[str]:
 def setting_name(st: dict) -> str:
     if "iso" in st:
         return f"iso={st['iso']:g}"
+    if "kappa" in st:  # F2-2l: the ray decoders
+        if "thr_pair" in st:
+            return f"kappa={st['kappa']:g}, pair={st['thr_pair']:g}"
+        return f"binarize, kappa={st['kappa']:g}"
     if st.get("occ_mode") == "binarize":
         return "binarize"
     if "occ_snap" in st:

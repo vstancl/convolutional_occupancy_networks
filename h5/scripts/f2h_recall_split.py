@@ -23,9 +23,9 @@ Per checkpoint and setting, over all shapes and axes:
   decoded hit the GT hit is matched with.
 
 The GT hit's partner is not returned by csgbox's ``match_optimal`` (it returns the flags and the list of |dt|). So the
-matching loop is repeated here as ``match_partners`` with the partner added; the script checks on every call that its
+matching loop with the partner added is ``match_partners`` of ``h5/thin_prf.py``; the script checks on every call that its
 matched flags equal ``match_optimal``'s. The rest is csgbox (``_ordinary_mask``, ``thin_pairs``, ``thin_bins``,
-``local_thickness``, ``_group_rank``).
+``local_thickness``).
 
 Check before the table: the 30k rows of head A (ordinary recall mir and M mir at 0.002) and of occfrac must equal those of
 ``h5/results/f2f/report.json`` to 4 decimals. If not, nothing is written and the script exits with status 2.
@@ -59,7 +59,6 @@ import torch  # noqa: E402
 from eval_rays import H, N_SMALL_BINS, RATIO_BAND, decode_by_axis, decoding_grid, prepare_fixed, run_decoder  # noqa: E402
 from data import DATA_ROOT, shape_ids  # noqa: E402
 from csgbox.ceilings import (  # noqa: E402
-    _group_rank,
     _ordinary_mask,
     local_thickness,
     match_optimal,
@@ -70,6 +69,7 @@ from csgbox.constants import MIR_THICKNESS_FACTOR  # noqa: E402
 from csgbox.thin import CLASSES  # noqa: E402
 from models import load_trained  # noqa: E402
 from f2f_reeval import DELTA, N_RAYS, N_SHAPES, SPLIT  # noqa: E402
+from thin_prf import match_partners  # noqa: E402
 
 HEAD_DIR = Path("~/PhD/data/csgbox/h5_runs/head_a_p128").expanduser()
 OCC_DIR = Path("~/PhD/runs/k1_128/K1_128_occfrac_128_p128").expanduser()
@@ -91,49 +91,6 @@ WALL, GAP = CLASSES.index("wall"), CLASSES.index("gap")
 DELTAS: dict[str, float] = {"0.002": DELTA, "h/2": H / 2.0, "h": H}
 REPORT_DIR = H5_DIR / "results" / "f2h"
 REPORT_F2F = H5_DIR / "results" / "f2f" / "report.json"
-
-
-def match_partners(gt, dec, tol: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """``csgbox.ceilings.match_optimal`` with the partner of every GT hit: returns ``(gt_matched, dec_matched,
-    partner)`` where ``partner[i]`` is the decoded index matched with GT hit i, -1 if none. Same loop as csgbox."""
-    R = gt.n_rays
-    gt_m = np.zeros(gt.t.size, dtype=bool)
-    dec_m = np.zeros(dec.t.size, dtype=bool)
-    partner = np.full(gt.t.size, -1, dtype=np.int64)
-    gray = gt.ray_of()
-    dray = dec.ray_of()
-    rows = np.arange(R)
-    for enter in (True, False):
-        gsel = np.flatnonzero(gt.enter == enter)
-        dsel = np.flatnonzero(dec.enter == enter)
-        if gsel.size == 0 or dsel.size == 0:
-            continue
-        grank, gw = _group_rank(gray[gsel], R)
-        drank, dw = _group_rank(dray[dsel], R)
-        tg = np.zeros((R, gw))
-        tolm = np.zeros((R, gw))
-        gidx = np.full((R, gw), -1, dtype=np.int64)
-        tg[gray[gsel], grank] = gt.t[gsel]
-        tolm[gray[gsel], grank] = tol[gsel]
-        gidx[gray[gsel], grank] = gsel
-        td = np.zeros((R, dw))
-        didx = np.full((R, dw), -1, dtype=np.int64)
-        td[dray[dsel], drank] = dec.t[dsel]
-        didx[dray[dsel], drank] = dsel
-        free = gidx >= 0
-        for s in range(dw):
-            live = didx[:, s] >= 0
-            p = td[:, s]
-            cand = free & live[:, None] & (np.abs(p[:, None] - tg) <= tolm)
-            j = np.argmin(np.where(cand, tg + tolm, np.inf), axis=1)
-            ok = cand[rows, j]
-            r = rows[ok]
-            jj = j[ok]
-            free[r, jj] = False
-            gt_m[gidx[r, jj]] = True
-            dec_m[didx[r, s]] = True
-            partner[gidx[r, jj]] = didx[r, s]
-    return gt_m, dec_m, partner
 
 
 def new_acc() -> dict:
