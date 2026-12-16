@@ -446,41 +446,74 @@ def select_f3c(records: list[dict], base_ord: float) -> dict | None:
     return best
 
 
-def first_pass(grid_recs: list[dict], base_ord: float, head: str,
-               sources: tuple = (None,)) -> tuple[dict | None, list[dict]]:
-    """The selection on the grid and, if it lies on an edge, the extension candidates of this head."""
-    sel = select_f3c(grid_recs, base_ord)
+CASE_CRITERION: str = "criterion"  # the selection meets the full criterion (ratio band, ordinary recall, F at h/2)
+CASE_BAND: str = "band_fallback"  # F3c-5 fallback: nothing meets the criterion; the band only, the highest F at h/2
+CASE_DEFAULT: str = "default"  # nothing in the ratio band: betas (0, 0) with the learned offsets (or head-A default)
+
+
+def select_band_f(records: list[dict]) -> dict | None:
+    """F3c-5 fallback: among the records in the ratio band, without the ordinary-recall limit, the highest pooled F at
+    h/2; ties to the first in order. None if no record is in the band."""
+    ok = [r for r in records if r["in_band"]]
+    if not ok:
+        return None
+    best = ok[0]
+    for r in ok[1:]:
+        if r["f_pool_h2"] > best["f_pool_h2"]:  # strict: ties keep the first in order
+            best = r
+    return best
+
+
+def select_with_case(records: list[dict], base_ord: float, fallback: bool) -> tuple[dict | None, str]:
+    """The full criterion first; with ``fallback`` (occfrac only) the band-only selection if that finds nothing; else
+    the default. Returns the record (or None) and the case that applied."""
+    sel = select_f3c(records, base_ord)
+    if sel is not None:
+        return sel, CASE_CRITERION
+    if fallback:
+        sel = select_band_f(records)
+        if sel is not None:
+            return sel, CASE_BAND
+    return None, CASE_DEFAULT
+
+
+def first_pass(grid_recs: list[dict], base_ord: float, head: str, sources: tuple = (None,),
+               fallback: bool = False) -> tuple[dict | None, list[dict], str]:
+    """The selection on the grid and, if it lies on an edge, the extension candidates of this head; and the case."""
+    sel, case = select_with_case(grid_recs, base_ord, fallback)
     ext = [] if sel is None else crf_extension(head, sel["params"], sources)
-    return sel, ext
+    return sel, ext, case
 
 
 def final_pass(grid_recs: list[dict], ext_recs: list[dict], base_ord: float, sel1: dict | None,
-               ext: list[dict]) -> dict:
-    """The final selection: the first one if there is no extension, else the selection again on the union."""
+               ext: list[dict], case1: str = CASE_DEFAULT, fallback: bool = False) -> dict:
+    """The final selection: the first one if there is no extension, else the selection again on the union (the full
+    criterion first, then the fallback if ``fallback``)."""
     if sel1 is None:
-        return {"selected": None, "extended": False, "extension": [], "records": grid_recs}
+        return {"selected": None, "case": CASE_DEFAULT, "extended": False, "extension": [], "records": grid_recs}
     if not ext:
-        return {"selected": sel1, "extended": False, "extension": [], "records": grid_recs}
+        return {"selected": sel1, "case": case1, "extended": False, "extension": [], "records": grid_recs}
     recs = grid_recs + ext_recs
-    return {"selected": select_f3c(recs, base_ord), "extended": True, "extension": [c["name"] for c in ext],
-            "records": recs}
+    sel, case = select_with_case(recs, base_ord, fallback)
+    return {"selected": sel, "case": case, "extended": True, "extension": [c["name"] for c in ext], "records": recs}
 
 
-def select_groups(base_cand: dict, groups: dict, run) -> dict:
+def select_groups(base_cand: dict, groups: dict, run, fallback: bool = False) -> dict:
     """``groups``: head name -> its offset sources (``(None,)`` for the head-A heads). Each head is selected on its own
-    candidates (all sources together); the base row and the grids in one pass, the extensions (if any) in a second."""
+    candidates (all sources together); the base row and the grids in one pass, the extensions (if any) in a second.
+    ``fallback`` (F3c-5, occfrac only) enables the band-only selection when the criterion finds nothing."""
     grids = {h: crf_grid(h, srcs) for h, srcs in groups.items()}
     recs = run([base_cand] + [c for h in groups for c in grids[h]])
     base_rec = recs[0]
     base_ord = base_rec["ord_recall"]
     by_head = {h: [r for r in recs[1:] if r["head"] == h] for h in groups}
-    first = {h: first_pass(by_head[h], base_ord, h, groups[h]) for h in groups}
+    first = {h: first_pass(by_head[h], base_ord, h, groups[h], fallback) for h in groups}
     ext_all = [c for h in groups for c in first[h][1]]
     ext_recs = run(ext_all) if ext_all else []
     heads = {}
     for h in groups:
         ext_h = [r for r in ext_recs if r["head"] == h]
-        heads[h] = final_pass(by_head[h], ext_h, base_ord, first[h][0], first[h][1])
+        heads[h] = final_pass(by_head[h], ext_h, base_ord, first[h][0], first[h][1], first[h][2], fallback)
     return {"base": base_rec, "base_ord": base_ord, "heads": heads}
 
 
@@ -1081,8 +1114,17 @@ def to_markdown_tune(doc: dict) -> str:
         hd = doc["heads"][h]
         L += ["", f"## Selection: {h}", ""]
         s_ = hd["selected"]
+        if occ:
+            case_text = {
+                CASE_CRITERION: "Case criterion: a setting meets the full criterion.",
+                CASE_BAND: "Case band_fallback: no setting meets the ordinary-recall limit; the fallback takes the highest "
+                           "pooled F at h/2 among the settings in the ratio band (no ordinary-recall limit).",
+                CASE_DEFAULT: "Case default: no setting is in the ratio band; the betas are (0, 0) with the learned "
+                              "offsets."}[hd["case"]]
+            L.append(case_text)
         if s_ is None:
-            L.append("Nothing qualifies: the betas are (0, 0) (default).")
+            if not occ:
+                L.append("Nothing qualifies: the betas are (0, 0) (default).")
         else:
             L.append(f"Selected {s_['name']}: decoded/GT {fm(s_['decoded_gt'], 3)}, ordinary recall "
                      f"{fm(s_['ord_recall'])}, pooled F at h/2 {fm(s_['f_pool_h2'])}. "
@@ -1152,7 +1194,7 @@ def cmd_tune(args) -> int:
         base_label = "head A s0 " + json.dumps(base)
     print(f"tune{' (occfrac trunk)' if occ else ''}: {len(ids)} shapes, device {args.device}; checkpoints "
           + ", ".join(f"{h} {chosen[h]['iteration']}" for h in groups), flush=True)
-    sel = select_groups(base_cand, groups, make_scorer(ids, models, device))
+    sel = select_groups(base_cand, groups, make_scorer(ids, models, device), fallback=occ)
     doc = {"split": SPLIT, "shapes": ids, "n_shapes": len(ids), "device": args.device, "code_head": p2l._git_head(),
            "run_dir": run_dir.as_posix(), "checkpoints": chosen, "nll_curve": log, "base": sel["base"],
            "base_ord": sel["base_ord"], "heads": sel["heads"], "frozen": frozen, "groups": list(groups),
@@ -1162,7 +1204,7 @@ def cmd_tune(args) -> int:
         if hd["selected"] is None:
             print(f"{h}: nothing qualifies; betas (0, 0)", flush=True)
         else:
-            print(f"{h}: selected {hd['selected']['name']} (extended {hd['extended']})", flush=True)
+            print(f"{h}: selected {hd['selected']['name']} (case {hd['case']}, extended {hd['extended']})", flush=True)
     doc["run_seconds"] = time.perf_counter() - t0
     if args.limit is not None:
         print(to_markdown_tune(doc))
@@ -1178,7 +1220,8 @@ def cmd_tune(args) -> int:
                                   "tune_nll": chosen[OCC_CRF]["nll"], "offset_source": source,
                                   "beta_pair": beta_pair, "beta_switch": beta_switch,
                                   "name": "default (0, 0), offsets learned" if kept else s_["name"],
-                                  "kept_default": kept, "extended": sel["heads"][OCC_CRF]["extended"]}
+                                  "kept_default": kept, "extended": sel["heads"][OCC_CRF]["extended"],
+                                  "case": sel["heads"][OCC_CRF]["case"]}
     else:
         chosen_json = {"base": {"net": HEAD_NET, "setting": base}, "run_dir": run_dir.as_posix()}
         for h in HEADS:

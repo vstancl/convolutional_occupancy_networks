@@ -227,6 +227,133 @@ def test_crf_extension_only_for_edges():
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# 3b. F3c-5b: the fallback of the occfrac selection (only for --frozen occfrac_128): the criterion, then the band only,
+#     then (0, 0) with the learned offsets; one extension for a selection on an edge, the full criterion first.
+# ---------------------------------------------------------------------------------------------------------------------
+
+OCC = f3c.OCC_CRF
+
+
+def _occ_run(score, calls=None):
+    """A scorer of the occfrac head: ``score(beta_pair, beta_switch, source)`` gives (F at h/2, ordinary recall, in band)
+    for each candidate; the base row has ordinary recall 0.5 (the limit is 0.49)."""
+
+    def run(cands):
+        if calls is not None:
+            calls.append([c["name"] for c in cands])
+        out = []
+        for c in cands:
+            if c["head"] == "base":
+                out.append({"name": "base", "head": "base", "params": {}, "setting": {}, "in_band": True,
+                            "ord_recall": 0.5, "f_pool_h2": 0.0})
+                continue
+            p = c["params"]
+            f, ordr, band = score(p["beta_pair"], p["beta_switch"], p["source"])
+            out.append({"name": c["name"], "head": c["head"], "params": p, "setting": c["setting"],
+                        "in_band": band, "ord_recall": ordr, "f_pool_h2": f})
+        return out
+
+    return run
+
+
+BASE_CAND = {"name": "base", "head": "base", "net": "occ", "role": "base", "params": {}, "setting": {}, "is_current": True}
+
+
+def test_fallback_criterion_wins_when_it_finds_something():
+    # one setting meets the criterion with a low F; the band-only fallback would take the F 0.9 setting instead
+    def score(bp, bs, src):
+        if (bp, bs, src) == (0.5, 0.25, "fraction"):
+            return 0.3, 0.5, True
+        return 0.9, 0.3, True
+
+    res = f3c.select_groups(BASE_CAND, {OCC: f3c.OFFSET_SOURCES}, _occ_run(score), fallback=True)
+    hd = res["heads"][OCC]
+    assert hd["case"] == f3c.CASE_CRITERION and hd["extended"] is False
+    assert hd["selected"]["params"] == {"beta_pair": 0.5, "beta_switch": 0.25, "source": "fraction"}
+
+
+def test_fallback_band_only_takes_the_highest_f_in_band_and_ties_to_first():
+    calls = []
+
+    def score(bp, bs, src):  # nothing meets the ordinary-recall limit; beta_pair 2 is out of the band
+        return -(bp - 0.5) ** 2 - (bs - 0.25) ** 2, 0.4, bp != 2.0
+
+    res = f3c.select_groups(BASE_CAND, {OCC: f3c.OFFSET_SOURCES}, _occ_run(score, calls), fallback=True)
+    hd = res["heads"][OCC]
+    assert hd["case"] == f3c.CASE_BAND and hd["extended"] is False
+    # interior optimum, in both sources: the tie goes to the first in order (learned)
+    assert hd["selected"]["params"] == {"beta_pair": 0.5, "beta_switch": 0.25, "source": "learned"}
+    assert len(calls) == 1  # interior: no extension pass
+
+
+def test_fallback_disabled_gives_the_default_as_for_head_a():
+    def score(bp, bs, src):
+        return -(bp - 0.5) ** 2, 0.4, True
+
+    res = f3c.select_groups(BASE_CAND, {OCC: f3c.OFFSET_SOURCES}, _occ_run(score), fallback=False)
+    assert res["heads"][OCC]["selected"] is None and res["heads"][OCC]["case"] == f3c.CASE_DEFAULT
+    res_all = f3c.select_all({"kappa": 0.25, "thr_pair": 0.25}, _fake_run([]))  # head-A path: no fallback argument
+    assert res_all["heads"]["context"]["case"] == f3c.CASE_CRITERION
+
+
+def test_fallback_nothing_in_band_is_the_default_with_learned_offsets_and_no_extension():
+    calls = []
+
+    def score(bp, bs, src):  # the best F is out of the band everywhere
+        return 0.9, 0.9, False
+
+    res = f3c.select_groups(BASE_CAND, {OCC: f3c.OFFSET_SOURCES}, _occ_run(score, calls), fallback=True)
+    hd = res["heads"][OCC]
+    assert hd["selected"] is None and hd["case"] == f3c.CASE_DEFAULT and hd["extended"] is False
+    assert len(calls) == 1
+
+
+def test_fallback_on_an_edge_extends_once_then_the_fallback_on_the_union():
+    calls = []
+
+    def score(bp, bs, src):  # no setting meets the limit; the best band F is at beta_pair -1 (edge) with beta_switch 0
+        return -(bp + 2.0) ** 2 - bs ** 2, 0.4, True
+
+    res = f3c.select_groups(BASE_CAND, {OCC: f3c.OFFSET_SOURCES}, _occ_run(score, calls), fallback=True)
+    hd = res["heads"][OCC]
+    assert len(calls) == 2 and len(calls[1]) == len(hd["extension"]) > 0  # one extension pass, extension only
+    assert hd["extended"] is True and hd["case"] == f3c.CASE_BAND
+    assert hd["selected"]["params"] == {"beta_pair": -2.0, "beta_switch": 0.0, "source": "learned"}
+    # beta_switch is not on an edge (0), so the extension is beta_pair -2 only, for both sources
+    assert len(hd["extension"]) == 2 * len(f3c.BETA_SWITCH_GRID)
+    assert all(" beta_pair=-2, " in n for n in hd["extension"])
+
+
+def test_fallback_on_an_edge_the_union_criterion_is_tried_first():
+    def score(bp, bs, src):
+        if bp == -2.0:  # the extension: meets the criterion with a lower F than the grid's best
+            return -1.0, 0.5, True
+        return -(bp + 1.0) ** 2 - bs ** 2, 0.4, True  # the grid: the best band F at the edge beta_pair -1
+
+    res = f3c.select_groups(BASE_CAND, {OCC: f3c.OFFSET_SOURCES}, _occ_run(score), fallback=True)
+    hd = res["heads"][OCC]
+    assert hd["extended"] is True and hd["case"] == f3c.CASE_CRITERION  # the criterion on the union, not the fallback
+    assert hd["selected"]["params"]["beta_pair"] == -2.0
+
+
+def test_tune_markdown_says_which_case_applied_for_occfrac():
+    rec = {"name": "ctx_occ learned beta_pair=0.5, beta_switch=0.25", "head": OCC, "params": {}, "setting": {},
+           "in_band": True, "ord_recall": 0.4, "f_pool_h2": 0.7, "decoded_gt": 1.0,
+           "thin_prf": {"h/2": {"f_score": (0.6, 0.7)}}}
+    doc = {"groups": [OCC], "frozen": f3c.FROZEN_OCC, "n_shapes": 2, "device": "cpu", "code_head": "x",
+           "run_seconds": 1.0, "run_dir": "r", "base": {"ord_recall": 0.5, "setting": {}}, "base_ord": 0.5,
+           "base_label": "b", "checkpoints": {OCC: {"iteration": 2, "nll": 0.1, "path": "p"}},
+           "nll_curve": [{"iteration": 2, "tune_nll_context": 0.1, "tune_offset_l1": 0.2}],
+           "heads": {OCC: {"selected": rec, "case": f3c.CASE_BAND, "extended": False, "extension": [], "records": [rec]}}}
+    md = f3c.to_markdown_tune(doc)
+    assert "Case band_fallback" in md and "Case criterion" not in md
+    doc["heads"][OCC]["case"] = f3c.CASE_DEFAULT
+    doc["heads"][OCC]["selected"] = None
+    md = f3c.to_markdown_tune(doc)
+    assert "Case default" in md and "learned offsets" in md
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # 4. The subcommands on 2 shapes, with the smoke checkpoint, writing nothing
 # ---------------------------------------------------------------------------------------------------------------------
 
