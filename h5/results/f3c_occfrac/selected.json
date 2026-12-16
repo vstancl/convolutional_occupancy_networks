@@ -1,0 +1,22 @@
+{
+ "base": {
+  "net": "occfrac_s0",
+  "setting": {
+   "occ_mode": "binarize"
+  }
+ },
+ "run_dir": "/home/wish/PhD/data/csgbox/h5_runs/f3c_occfrac_s0",
+ "frozen": "occfrac_128",
+ "context": {
+  "checkpoint": "/home/wish/PhD/data/csgbox/h5_runs/f3c_occfrac_s0/model_it20000.pt",
+  "iteration": 20000,
+  "tune_nll": 3.2661468994617464,
+  "offset_source": "fraction",
+  "beta_pair": 2.0,
+  "beta_switch": 0.5,
+  "name": "ctx_occ fraction beta_pair=2, beta_switch=0.5",
+  "kept_default": false,
+  "extended": true,
+  "case": "criterion"
+ }
+}
