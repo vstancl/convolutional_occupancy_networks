@@ -85,7 +85,26 @@ P2L_DIR: Path = H5_DIR / "results" / "p2l"
 P2L_SELECTED: Path = P2L_DIR / "selected.json"
 P2L_PER_SHAPE: Path = P2L_DIR / "per_shape.npz"
 HEADS: tuple[str, ...] = ("grammar", "context")
-HEAD_NET: str = "head_a_s0"  # the frozen head A and the base row
+HEAD_NET: str = "head_a_s0"  # the frozen head A and the base row (seed 0)
+HEAD_SEEDS: tuple[int, ...] = (0, 1)
+
+
+def head_net(seed: int) -> str:
+    """Name of the frozen head A of a seed, in p2l_thin.report_networks; also its base row."""
+    return f"head_a_s{seed}"
+
+
+def is_head_a(net: str) -> bool:
+    return net.startswith("head_a_s")
+
+
+def run_dir_of(seed: int) -> Path:
+    return Path(f"~/PhD/data/csgbox/h5_runs/f3c_head_a_s{seed}").expanduser()
+
+
+def out_dir_of(seed: int) -> Path:
+    """results/f3c for seed 0 (unchanged); results/f3c_s{seed} for the other seeds."""
+    return REPORT_DIR if seed == 0 else H5_DIR / "results" / f"f3c_s{seed}"
 BETA_PAIR_GRID: tuple[float, ...] = (-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0)
 BETA_SWITCH_GRID: tuple[float, ...] = (-0.5, -0.25, 0.0, 0.25, 0.5, 1.0)
 EXT_RULES: tuple[tuple[str, str, float], ...] = (  # (parameter, edge, new value): the one-time extension of the grid
@@ -98,7 +117,11 @@ E1_ORD_SLACK: float = 0.02
 E2_F12_MIN: float = 0.10
 SIMILAR_F02: float = 0.01  # the grammar head is reported as within this of the context head
 COUNT_FIELDS: tuple[str, ...] = ("gt_hits", "dec_hits", "n_ord", "ord_rec", "m_small", "m_rec", "thin", "cross")
-C0_ROWS: dict[str, str] = {"base": "ha0_sel", "oc0": "oc0", "h8": "h8_sel"}  # report row -> per_shape.npz row
+
+
+def c0_rows(seed: int) -> dict[str, str]:
+    """Report row -> per_shape.npz row for C0 (base, occfrac of the seed, hits_8)."""
+    return {"base": f"ha{seed}_sel", "oc0": f"oc{seed}", "h8": "h8_sel"}
 CHECK_SHAPE: str = "10056"  # val position 56 (the shape of the thin-count check)
 CHECK_POSITION: int = 56
 
@@ -170,7 +193,7 @@ def row_decs(row: p2l.RRow, hp: HeadPass, ray_axis: np.ndarray, net_outs: dict, 
     network (its outputs in ``net_outs``, decoded by ``decode_by_axis`` with its target)."""
     if row.net in HEADS:
         return crf_decs(hp.e[row.net], row.setting["beta_pair"], row.setting["beta_switch"], hp.outs, ray_axis)
-    if row.net == HEAD_NET:
+    if is_head_a(row.net):
         return decode_by_axis("head_a", hp.outs, ray_axis, row.setting)
     return decode_by_axis(nets[row.net][1], net_outs[row.net], ray_axis, row.setting)
 
@@ -209,7 +232,7 @@ def score_over_shapes(ids: list[str], rows: list[p2l.RRow], models: Models, devi
         t0 = time.perf_counter()
         prep = prepare_all(sid, root)
         hp = head_pass(models.head_a, models.grammar, models.context, prep, device, root)
-        needed = {r.net for r in rows} - set(HEADS) - {HEAD_NET}
+        needed = {r.net for r in rows if r.net not in HEADS and not is_head_a(r.net)}
         net_outs = {name: run_decoder(models.nets[name][0], prep, device, root=root) for name in needed}
         thick = [local_thickness(prep.gt_sub[a]) for a in range(3)]
         decs = [row_decs(r, hp, prep.ray_axis, net_outs, models.nets) for r in rows]
@@ -378,12 +401,12 @@ def read_tune_log(run_dir: Path) -> list[dict]:
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def head_a_path() -> Path:
-    return p2l.report_networks()[HEAD_NET][0] / f"model_it{p2l.ITER}.pt"
+def head_a_path(seed: int = 0) -> Path:
+    return p2l.report_networks()[head_net(seed)][0] / f"model_it{p2l.ITER}.pt"
 
 
-def load_head_a(device):
-    path = head_a_path()
+def load_head_a(device, seed: int = 0):
+    path = head_a_path(seed)
     model, _blob = load_trained(path, device, "head_a")
     return model, path
 
@@ -440,7 +463,7 @@ def evaluate_f3c_rule(v: dict) -> dict:
     return {"conditions": conds, "E1": bool(e1), "E2": e2}
 
 
-def c0_check(counts: dict, rows: list[p2l.RRow], ids: list[str]) -> dict:
+def c0_check(counts: dict, rows: list[p2l.RRow], ids: list[str], seed: int = 0) -> dict:
     """C0: the rows base, oc0 and h8 against ``results/p2l/per_shape.npz`` (ha0_sel, oc0, h8_sel), every count array,
     shape by shape, over the shapes run. Returns the mismatching shapes per field."""
     ref = np.load(P2L_PER_SHAPE)
@@ -454,7 +477,7 @@ def c0_check(counts: dict, rows: list[p2l.RRow], ids: list[str]) -> dict:
     out["shapes_match"] = True
     names = [str(x) for x in ref["rows"]]
     idx = {r.key: i for i, r in enumerate(rows)}
-    for key, ref_name in C0_ROWS.items():
+    for key, ref_name in c0_rows(seed).items():
         i, j = idx[key], names.index(ref_name)
         mism = {}
         for field in COUNT_FIELDS:
@@ -513,10 +536,11 @@ def to_markdown_report(doc: dict, rows: list[p2l.RRow], sel: dict) -> str:
     fm = p2l._fmt
     L = ["# F3c-3 evaluation: CRF heads on val 0-199, and the rule of F3c", "",
          f"Shapes {doc['n_shapes']} (val positions {EVAL_START}-{EVAL_STOP - 1}); all 3 x 128^2 rays per shape; frozen "
-         f"head A s0 at iteration {p2l.ITER}. Device {doc['device']}. Code HEAD {p2l._git_head()}. Run time "
+         f"head A s{doc['head_seed']} at iteration {p2l.ITER}. Device {doc['device']}. Code HEAD {p2l._git_head()}. Run time "
          f"{doc['run_seconds']:.0f} s. Bootstrap: {p2l.BOOT_B} paired resamples, seed {p2l.BOOT_SEED}.", "",
          "## Heads", "",
-         f"- base: head A s0, {json.dumps(sel['base']['setting'])}, `{head_a_path().as_posix()}`",
+         f"- base: head A s{doc['head_seed']}, {json.dumps(sel['base']['setting'])}, "
+         f"`{head_a_path(doc['head_seed']).as_posix()}`",
          f"- context: iteration {sel['context']['iteration']} (tune NLL {fm(sel['context']['tune_nll'])}), "
          f"beta_pair {sel['context']['beta_pair']:g}, beta_switch {sel['context']['beta_switch']:g}"
          f"{' (default, nothing qualified)' if sel['context']['kept_default'] else ''}, "
@@ -590,53 +614,62 @@ def to_markdown_report(doc: dict, rows: list[p2l.RRow], sel: dict) -> str:
 
 def cmd_report(args) -> int:
     t0 = time.perf_counter()
+    seed = int(args.head_seed)
     all_ids = shape_ids(SPLIT, DATA_ROOT)[EVAL_START:EVAL_STOP]
     if len(all_ids) != EVAL_STOP - EVAL_START:
         print(f"val.lst has {len(all_ids)} shapes in 0-199; 200 expected", file=sys.stderr)
         return 2
     ids = all_ids if args.limit is None else all_ids[: min(args.limit, len(all_ids))]
     device = torch.device(args.device)
-    sel = json.loads(Path(args.selected).read_text(encoding="utf-8"))
-    head_a, head_path = load_head_a(device)
+    selected = Path(args.selected) if args.selected else out_dir_of(seed) / "selected.json"
+    sel = json.loads(selected.read_text(encoding="utf-8"))
+    if sel["base"]["net"] != head_net(seed):
+        print(f"{selected} was selected on {sel['base']['net']}, not on {head_net(seed)}", file=sys.stderr)
+        return 2
+    head_a, head_path = load_head_a(device, seed)
     grammar, blob_g = load_crf(Path(sel["grammar"]["checkpoint"]), "grammar", device)
     context, blob_c = load_crf(Path(sel["context"]["checkpoint"]), "context", device)
     check_frozen(head_a, blob_g, head_path, "grammar")
     check_frozen(head_a, blob_c, head_path, "context")
     nets = p2l.report_networks()
     p2l_sel = json.loads(P2L_SELECTED.read_text(encoding="utf-8"))
-    occ, _ = load_trained(nets["occfrac_s0"][0] / f"model_it{p2l.ITER}.pt", device, "occfrac_128")
+    occ_net = f"occfrac_s{seed}"
+    occ, _ = load_trained(nets[occ_net][0] / f"model_it{p2l.ITER}.pt", device, "occfrac_128")
     h8, _ = load_trained(nets["hits_8_s0"][0] / f"model_it{p2l.ITER}.pt", device, "hits_8")
-    models = Models(head_a, grammar, context, {"occfrac_s0": (occ, "occfrac_128"), "hits_8_s0": (h8, "hits_8")})
+    models = Models(head_a, grammar, context, {occ_net: (occ, "occfrac_128"), "hits_8_s0": (h8, "hits_8")})
     ha = base_setting()
     rows = [
-        p2l.RRow("base", f"head_a s0 selected (kappa {ha['kappa']:g}, pair {ha['thr_pair']:g})", HEAD_NET, ha, "base"),
+        p2l.RRow("base", f"head_a s{seed} selected (kappa {ha['kappa']:g}, pair {ha['thr_pair']:g})",
+                 head_net(seed), ha, "base"),
         p2l.RRow("ctx", f"context head (beta_pair {sel['context']['beta_pair']:g}, beta_switch "
                         f"{sel['context']['beta_switch']:g})", "context",
                  {"beta_pair": sel["context"]["beta_pair"], "beta_switch": sel["context"]["beta_switch"]}, "crf"),
         p2l.RRow("gr", f"grammar head (beta_pair {sel['grammar']['beta_pair']:g}, beta_switch "
                        f"{sel['grammar']['beta_switch']:g})", "grammar",
                  {"beta_pair": sel["grammar"]["beta_pair"], "beta_switch": sel["grammar"]["beta_switch"]}, "crf"),
-        p2l.RRow("oc0", "occfrac s0 binarize", "occfrac_s0", dict(p2l_sel["occfrac_128"]), "binarize"),
+        p2l.RRow("oc0", f"occfrac s{seed} binarize", occ_net, dict(p2l_sel["occfrac_128"]), "binarize"),
         p2l.RRow("h8", f"hits_8 s0 selected thr {p2l_sel['hits_8']['thr']:g}", "hits_8_s0",
                  dict(p2l_sel["hits_8"]), "selected"),
     ]
-    print(f"report: {len(ids)} shapes, {len(rows)} rows, device {args.device}", flush=True)
+    print(f"report: seed {seed}, {len(ids)} shapes, {len(rows)} rows, device {args.device}", flush=True)
     if args.device != "cuda":
         print("note: the C0 reference is a cuda run; a cpu run can differ at threshold ties", flush=True)
     counts = score_over_shapes(ids, rows, models, device)
-    c0 = c0_check(counts, rows, ids)
+    c0 = c0_check(counts, rows, ids, seed)
     print(f"C0 {'PASS' if c0['ok'] else 'FAIL'} ({len(ids)} shapes)", flush=True)
     if not c0["ok"]:
         bad = [(rr["key"], f, rr["mismatch"][f][:5]) for rr in c0["rows"] for f in COUNT_FIELDS if rr["mismatch"][f]]
         print(f"C0 failed; nothing written: {bad}", file=sys.stderr)
         return 2
     doc = build_report(counts, rows, ids, sel, time.perf_counter() - t0, args.device, c0)
+    doc["head_seed"] = seed
     text = to_markdown_report(doc, rows, sel)
     print(text)
     if args.limit is not None:
         return 0
-    REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    np.savez(REPORT_DIR / "per_shape.npz", shapes=np.asarray(ids), rows=np.asarray([r.key for r in rows]),
+    out = out_dir_of(seed)
+    out.mkdir(parents=True, exist_ok=True)
+    np.savez(out / "per_shape.npz", shapes=np.asarray(ids), rows=np.asarray([r.key for r in rows]),
              tols=np.asarray(p2l.TOL_NAMES), thin_keys=np.asarray(p2l.COUNT_KEYS), bins=np.asarray(p2l.BIN_LABELS),
              thin=counts["thin"], gt_hits=counts["gt_hits"], dec_hits=counts["dec_hits"], n_ord=counts["n_ord"],
              ord_rec=counts["ord_rec"], m_small=counts["m_small"], m_rec=counts["m_rec"], cross=counts["cross"],
@@ -645,9 +678,53 @@ def cmd_report(args) -> int:
     doc_json.update({"selected": sel, "code_head": p2l._git_head(),
                      "rows": [dict(key=r.key, label=r.label, net=r.net, setting=r.setting, role=r.role) for r in rows],
                      "head_a_checkpoint": head_path.as_posix()})
-    (REPORT_DIR / "report.json").write_text(json.dumps(doc_json, indent=1, default=float), encoding="utf-8")
-    (REPORT_DIR / "report.md").write_text(text, encoding="utf-8")
-    print(f"written to {REPORT_DIR}; run {doc['run_seconds']:.0f} s")
+    (out / "report.json").write_text(json.dumps(doc_json, indent=1, default=float), encoding="utf-8")
+    (out / "report.md").write_text(text, encoding="utf-8")
+    print(f"written to {out}; run {doc['run_seconds']:.0f} s")
+    return 0
+
+
+def transfer_selection(run_dir: Path, betas_doc: dict, betas_source: str, seed: int, base: dict,
+                       exists=None) -> dict:
+    """The selection of a run that is not tuned: per head the lowest-NLL checkpoint of this run's tune.jsonl (a file
+    must exist), and the betas, names and flags of the seed-0 selection ``betas_doc`` (its selected.json)."""
+    log = read_tune_log(run_dir)
+    if exists is None:
+        exists = lambda it: (run_dir / f"model_it{it}.pt").exists()  # noqa: E731
+    out = {"base": {"net": head_net(seed), "setting": dict(base)}, "run_dir": run_dir.as_posix(),
+           "betas_from": betas_source}
+    for h in HEADS:
+        it, nll = choose_checkpoint(log, h, exists=exists)
+        b = betas_doc[h]
+        out[h] = {"checkpoint": (run_dir / f"model_it{it}.pt").as_posix(), "iteration": it, "tune_nll": nll,
+                  "beta_pair": float(b["beta_pair"]), "beta_switch": float(b["beta_switch"]), "name": b["name"],
+                  "kept_default": bool(b["kept_default"]), "extended": bool(b["extended"])}
+    return out
+
+
+def cmd_transfer(args) -> int:
+    seed = int(args.head_seed)
+    if seed == 0:
+        print("transfer is for the other seeds (--head-seed 1); seed 0 is tuned", file=sys.stderr)
+        return 2
+    run_dir = Path(args.run_dir).expanduser() if args.run_dir else run_dir_of(seed)
+    betas_path = Path(args.betas)
+    betas_doc = json.loads(betas_path.read_text(encoding="utf-8"))
+    sel = transfer_selection(run_dir, betas_doc, betas_path.as_posix(), seed, base_setting())
+    device = torch.device(args.device)
+    head_a, head_path = load_head_a(device, seed)
+    for h in HEADS:
+        _mod, blob = load_crf(Path(sel[h]["checkpoint"]), h, device)
+        check_frozen(head_a, blob, head_path, h)
+        if int(blob["iteration"]) != sel[h]["iteration"]:
+            raise ValueError(f"{h}: the file holds iteration {blob['iteration']}, the log chose {sel[h]['iteration']}")
+    out = out_dir_of(seed)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "selected.json").write_text(json.dumps(sel, indent=1), encoding="utf-8")
+    for h in HEADS:
+        print(f"{h}: iteration {sel[h]['iteration']} (tune NLL {sel[h]['tune_nll']:.4f}), betas "
+              f"({sel[h]['beta_pair']:g}, {sel[h]['beta_switch']:g}) from {betas_path}")
+    print(f"written to {out / 'selected.json'}")
     return 0
 
 
@@ -697,6 +774,9 @@ def to_markdown_tune(doc: dict) -> str:
 
 def cmd_tune(args) -> int:
     t0 = time.perf_counter()
+    if int(args.head_seed) != 0:
+        print("tune selects the betas on seed 0 only; for seed 1 use transfer", file=sys.stderr)
+        return 2
     ids = shape_ids(SPLIT, DATA_ROOT)[TUNE_START:TUNE_STOP]
     if len(ids) != TUNE_STOP - TUNE_START:
         print(f"val.lst has {len(ids)} shapes after position {TUNE_START}; 50 expected", file=sys.stderr)
@@ -761,12 +841,21 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--device", default="cuda", choices=["cpu", "cuda"])
     t.add_argument("--limit", type=int, default=None, help="the first n tuning shapes; prints, writes nothing")
     t.add_argument("--run-dir", default=str(RUN_DIR_DEFAULT), help="the training run (tune.jsonl, model_it*.pt)")
+    t.add_argument("--head-seed", type=int, choices=HEAD_SEEDS, default=0)
     t.set_defaults(func=cmd_tune)
+    x = sub.add_parser("transfer", help="seed 1: the checkpoints of this run, the betas of the seed-0 selection")
+    x.add_argument("--device", default="cuda", choices=["cpu", "cuda"])
+    x.add_argument("--run-dir", default=None, help="the training run of this seed (default f3c_head_a_s{seed})")
+    x.add_argument("--betas", default=str(REPORT_DIR / "selected.json"), help="the seed-0 selected.json of tune")
+    x.add_argument("--head-seed", type=int, choices=HEAD_SEEDS, default=1)
+    x.set_defaults(func=cmd_transfer)
     r = sub.add_parser("report", help="evaluate the selected betas on val 0-199 and apply the rule")
     r.add_argument("--device", default="cuda", choices=["cpu", "cuda"])
     r.add_argument("--limit", type=int, default=None,
                    help="the first n evaluation shapes; C0 is still checked on them; prints, writes nothing")
-    r.add_argument("--selected", default=str(REPORT_DIR / "selected.json"), help="the selected.json of tune")
+    r.add_argument("--selected", default=None,
+                   help="the selected.json of tune (seed 0) or of transfer (seed 1); default out_dir of the seed")
+    r.add_argument("--head-seed", type=int, choices=HEAD_SEEDS, default=0)
     r.set_defaults(func=cmd_report)
     args = p.parse_args(argv)
     return args.func(args)
