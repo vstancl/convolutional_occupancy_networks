@@ -24,6 +24,8 @@ equal (types 1 and 3). The "pair" bit of a cell whose boundary states differ is 
 - ``ContextHead``: 3 conv layers over the 64 trunk samples of a ray (features (..., 32, 64) of ``H5RayModel``); its 12
   output channels of sample ``m`` are the six types of cell ``2m`` (channels 0 to 5) and cell ``2m + 1`` (channels 6 to
   11). The last layer is zero-initialized.
+- ``ContextOffsetHead`` (F3c-5): the same stack with 16 output channels, per cell the 6 type scores and 2 raw
+  offsets of head A (``head_a.offsets_from_raw``); its forward returns ``(scores, off_raw)``.
 
 The DP loops over the N cells in Python and vectorizes over the rays. Sign logits are used unclipped; the probabilities
 of ``ray_decode`` are clipped to [1e-4, 1 - 1e-4], so the two agree only for |logit| <= 9.2 (the tests use |logit| <= 5).
@@ -184,6 +186,35 @@ class ContextHead(nn.Module):
         y = self.conv3(F.relu(self.conv2(F.relu(self.conv1(x)))))  # (M, 12, samples)
         y = y.permute(0, 2, 1).reshape(-1, self.samples, 2, N_TYPES)  # [m, i, t] = channel i * 6 + t
         return y.reshape(*lead, 2 * self.samples, N_TYPES)  # cell 2m + i
+
+
+N_OFFSETS: int = 2  # raw offsets per cell (head A's off_raw)
+
+
+class ContextOffsetHead(ContextHead):
+    """``ContextHead`` with two raw offsets per cell (F3c-5): the last layer has 16 channels per sample; channel
+    ``i * 8 + k`` of sample ``m`` is, for cell ``2m + i``, the score of type ``k`` (k < 6) or the raw offset ``k - 6``
+    (k = 6, 7). Everything else as ``ContextHead``, including the zero-initialized last layer.
+
+    ``forward(feats)`` returns ``(scores (..., 128, 6), off_raw (..., 128, 2))``; ``offsets_from_raw`` of head A gives
+    the offsets in cell units.
+    """
+
+    def __init__(self, c_in: int = CONTEXT_CHANNELS, hidden: int = CONTEXT_HIDDEN, samples: int = CONTEXT_SAMPLES):
+        super().__init__(c_in=c_in, hidden=hidden, samples=samples)
+        self.per_cell = N_TYPES + N_OFFSETS
+        self.conv3 = nn.Conv1d(hidden, 2 * self.per_cell, kernel_size=1)
+        nn.init.zeros_(self.conv3.weight)
+        nn.init.zeros_(self.conv3.bias)
+
+    def forward(self, feats: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        lead = feats.shape[:-2]
+        x = feats.reshape(-1, feats.shape[-2], feats.shape[-1])
+        y = self.conv3(F.relu(self.conv2(F.relu(self.conv1(x)))))  # (M, 16, samples)
+        y = y.permute(0, 2, 1).reshape(-1, self.samples, 2, self.per_cell)  # [m, i, k] = channel i * 8 + k
+        scores = y[..., :N_TYPES].reshape(-1, 2 * self.samples, N_TYPES)
+        off_raw = y[..., N_TYPES:].reshape(-1, 2 * self.samples, N_OFFSETS)
+        return scores.reshape(*lead, 2 * self.samples, N_TYPES), off_raw.reshape(*lead, 2 * self.samples, N_OFFSETS)
 
 
 def n_params(module: nn.Module) -> int:

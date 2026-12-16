@@ -981,3 +981,17 @@ Files per run: `phd_work/logs/w{R}_{variant}.log` (train), `..._gpu.csv`, `..._g
 - **Change** (`h5/scripts/dump_decoded.py`, `h5/tests/test_dump_decoded.py`, commit `ec5d86e`): `dump --start S` (default 0) takes shapes `S .. S+n_shapes-1` of the split. `start` is written to `manifest.json` and is part of `_manifest_key` (a manifest without `start` reads as 0). A window past the end of the split is an error.
 - **Why no parity test:** the change does not alter any numerical output. With the default `start=0` the shape list, the decoder, the npz files and the manifest fields are the same as before (apart from the new `start` key); the non-zero `start` is only a different slice of the same split list.
 - **Tests:** `h5/tests/test_dump_decoded.py` (15 passed): the id window, the out-of-range error, the key mismatch on start stopping the dump, an old manifest reading as 0.
+
+## 2026-12-16 — `thin_prf_counts` crashed on an empty decoded set (F3c-5, no parity test)
+
+- **Error** (`h5/thin_prf.py`, lines 93 and 129, in `thin_prf_counts` and its gap/wall counterpart): with no decoded hit on
+  an axis while the GT has thin pairs, `dray[np.maximum(partner[kg], 0)]` indexes an empty array and raises
+  `IndexError: index 0 is out of bounds for axis 0 with size 0`. Found by the F3c-5 tune: an untrained context head
+  (zero scores after 2 iterations) decodes no hit on every axis for some betas.
+- **Fix:** the comparison is computed by the new helper `_same_decoded_ray`, which evaluates it only where both partners
+  are matched (-1 elsewhere, and False there). The two `adj` lines already required both partners to be >= 0, so the
+  result is the same on every input that did not crash.
+- **Why no parity test:** the change does not alter any numerical output: for every input that ran before, the mask
+  and the counts are the same; the only change is that an empty decoded set gives all False instead of an exception.
+- **Tests:** `h5/tests/test_p2l_thin_prf.py` and `h5/tests/test_p2l_thin_script.py` (17 passed); the F3c-5 tune on the
+  tiny occfrac run (`h5/tests/test_f3c_occfrac.py`).

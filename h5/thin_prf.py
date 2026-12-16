@@ -90,7 +90,7 @@ def gt_thin_recall(gt: RayHits, dec: RayHits, axis: int, tol: float) -> tuple[np
     kg, lg = k[keep], length[keep]
     dray = dec.ray_of()
     adj = (partner[kg + 1] == partner[kg] + 1) & (partner[kg] >= 0) & (partner[kg + 1] >= 0)
-    adj &= dray[np.maximum(partner[kg], 0)] == dray[np.maximum(partner[kg + 1], 0)]
+    adj &= _same_decoded_ray(partner[kg], partner[kg + 1], dray)
     return kg, lg, gm[kg] & gm[kg + 1] & adj
 
 
@@ -100,6 +100,15 @@ def _bin_of(length: np.ndarray) -> np.ndarray:
     out = np.full(lh.shape, -1, dtype=np.int64)
     out[(lh >= BIN_EDGES[0]) & (lh < BIN_EDGES[1])] = 0
     out[(lh >= BIN_EDGES[1]) & (lh < BIN_EDGES[2])] = 1
+    return out
+
+
+def _same_decoded_ray(pa: np.ndarray, pb: np.ndarray, dray: np.ndarray) -> np.ndarray:
+    """Whether the decoded hits ``pa`` and ``pb`` (partner indices, -1 if none) lie on the same ray. False where either is
+    -1; indexes ``dray`` only at matched positions, so an empty decoded set (no hits on the axis) gives all False."""
+    out = np.zeros(pa.size, dtype=bool)
+    ok = np.flatnonzero((pa >= 0) & (pb >= 0))
+    out[ok] = dray[pa[ok]] == dray[pb[ok]]
     return out
 
 
@@ -126,7 +135,7 @@ def thin_prf_counts(gt: RayHits, dec: RayHits, axis: int, tol: float) -> dict[st
     kg, lg = k[keep], length[keep]
     bg = _bin_of(lg)
     adj = (partner[kg + 1] == partner[kg] + 1) & (partner[kg] >= 0) & (partner[kg + 1] >= 0)
-    adj &= dray[np.maximum(partner[kg], 0)] == dray[np.maximum(partner[kg + 1], 0)]
+    adj &= _same_decoded_ray(partner[kg], partner[kg + 1], dray)
     rec = gm[kg] & gm[kg + 1] & adj
     for b in range(len(BIN_LABELS)):
         counts["n_gt"][b] += int(np.sum(bg == b))

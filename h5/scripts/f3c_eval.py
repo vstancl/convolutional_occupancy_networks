@@ -33,6 +33,11 @@ binarize, hits_8 s0 thr 0.8. C0 comes first: the rows base, occfrac s0 and hits_
 stops with status 2 and writes nothing. The rule (E1, E2) and the descriptive tables follow. ``--limit n`` runs the first
 n shapes (C0 is still checked on them), prints the report and writes nothing.
 
+F3c-5 (``--frozen occfrac_128`` on tune and report): the context head with offsets on the frozen trunk of occfrac_128
+(run ``f3c_occfrac_s0``), two offset sources (learned, fraction). Its tune writes ``results/f3c_occfrac``; its report
+has the rows occfrac binarize, context on occfrac, base and context on head A s0 and hits_8, checks C0 against
+``results/f3c/per_shape.npz`` and applies rule D (``evaluate_occ_rule``). Head A and its defaults are unchanged.
+
 C0 is a cuda check: the reference per_shape.npz was computed on cuda, and float differences between devices flip
 threshold decisions (on cpu the occfrac s0 row of shape 10000 has 93958 decoded hits against 93944 in the reference). A
 cpu run can therefore stop at C0 with status 2; the saved report must come from cuda.
@@ -71,7 +76,7 @@ from eval_rays import (  # noqa: E402
 from data import DATA_ROOT, shape_ids  # noqa: E402
 from head_a import N_CELLS_A, decode_head_a, offsets_from_raw  # noqa: E402
 from models import load_trained  # noqa: E402
-from ray_crf import ContextHead, GrammarHead, viterbi_types  # noqa: E402
+from ray_crf import ContextHead, ContextOffsetHead, GrammarHead, viterbi_types  # noqa: E402
 from csgbox.ceilings import RayHits, local_thickness  # noqa: E402
 import f3c_train  # noqa: E402  (state_hash of the frozen head A)
 import p2l_thin as p2l  # noqa: E402  (scoring, metric, bootstrap, tables of F2-2l)
@@ -87,6 +92,19 @@ P2L_PER_SHAPE: Path = P2L_DIR / "per_shape.npz"
 HEADS: tuple[str, ...] = ("grammar", "context")
 HEAD_NET: str = "head_a_s0"  # the frozen head A and the base row (seed 0)
 HEAD_SEEDS: tuple[int, ...] = (0, 1)
+# F3c-5: the context head with offsets on the frozen trunk of occfrac_128 (seed 0); defaults of the head-A path unchanged.
+FROZEN_HEAD_A: str = "head_a"
+FROZEN_OCC: str = "occfrac_128"
+FROZEN_CHOICES: tuple[str, ...] = (FROZEN_HEAD_A, FROZEN_OCC)
+OCC_NET: str = "occfrac_s0"  # the frozen occfrac network (= report_networks; the binarize row)
+OCC_CRF: str = "ctx_occ"  # the row/head name of ContextOffsetHead on the occfrac trunk
+OFFSET_SOURCES: tuple[str, ...] = ("learned", "fraction")
+RUN_DIR_OCC: Path = Path("~/PhD/data/csgbox/h5_runs/f3c_occfrac_s0").expanduser()
+REPORT_OCC: Path = H5_DIR / "results" / "f3c_occfrac"
+F3C_PER_SHAPE: Path = REPORT_DIR / "per_shape.npz"  # the reference of the occfrac report's C0 (F3c-3 rows)
+F3C_SELECTED: Path = REPORT_DIR / "selected.json"  # the head-A selection (base and context rows of the occfrac report)
+HEAD_MODULES: dict = {"grammar": (GrammarHead, "grammar"), "context": (ContextHead, "context"),
+                      OCC_CRF: (ContextOffsetHead, "context")}  # head name -> (module class, key in the checkpoint)
 
 
 def head_net(seed: int) -> str:
@@ -122,6 +140,7 @@ COUNT_FIELDS: tuple[str, ...] = ("gt_hits", "dec_hits", "n_ord", "ord_rec", "m_s
 def c0_rows(seed: int) -> dict[str, str]:
     """Report row -> per_shape.npz row for C0 (base, occfrac of the seed, hits_8)."""
     return {"base": f"ha{seed}_sel", "oc0": f"oc{seed}", "h8": "h8_sel"}
+OCC_C0_ROWS: dict = {"base": "base", "ctx": "ctx", "oc0": "oc0", "h8": "h8"}  # report row -> F3c per_shape.npz row
 CHECK_SHAPE: str = "10056"  # val position 56 (the shape of the thin-count check)
 CHECK_POSITION: int = 56
 
@@ -140,11 +159,23 @@ class HeadPass:
 
 
 @dataclass
+class OccPass:
+    """The frozen occfrac network on all rays of a shape: the scores ``e`` (R, 128, 6) and raw offsets (R, 128, 2) of the
+    context head with offsets, and the cell fractions ``frac`` = sigmoid(logit) (R, 128)."""
+
+    e: torch.Tensor
+    off_raw: np.ndarray
+    frac: np.ndarray
+
+
+@dataclass
 class Models:
-    head_a: object
-    grammar: object
-    context: object
+    head_a: object | None
+    grammar: object | None
+    context: object | None
     nets: dict  # other networks: name -> (model, target), run with ``run_decoder``
+    occ: object | None = None  # the frozen occfrac network (F3c-5 rows: context on occfrac)
+    ctx_occ: object | None = None  # ContextOffsetHead on the trunk of ``occ``
 
 
 @torch.no_grad()
@@ -152,7 +183,7 @@ def head_pass(head_a, grammar, context, prep, device, root=DATA_ROOT) -> HeadPas
     """Frozen head A on all rays of a shape (``decode_with_trunk``, chunked as ``run_decoder``), and the scores of both
     CRF heads on the same rays. No gradients anywhere."""
     parts = {"sign_logits": [], "pair_logits": [], "off_raw": []}
-    e_g, e_c = [], []
+    e_g, e_c = [], []  # e_g stays empty when there is no grammar head
     with deterministic_kernels():
         inputs = torch.as_tensor(shape_points(prep.shape_id, root), device=device)[None]
         planes = head_a.encode(inputs)
@@ -163,14 +194,61 @@ def head_pass(head_a, grammar, context, prep, device, root=DATA_ROOT) -> HeadPas
             out, feats = head_a.decode_with_trunk(planes, ax_t, uv_t)
             for k in parts:
                 parts[k].append(out[k][0].cpu().numpy())
-            e_g.append(grammar(out["sign_logits"][0], out["pair_logits"][0]))
+            if grammar is not None:
+                e_g.append(grammar(out["sign_logits"][0], out["pair_logits"][0]))
             e_c.append(context(feats[0]))
-    return HeadPass({k: np.concatenate(v, axis=0) for k, v in parts.items()},
-                    {"grammar": torch.cat(e_g), "context": torch.cat(e_c)})
+    e = {"context": torch.cat(e_c)}
+    if grammar is not None:
+        e["grammar"] = torch.cat(e_g)
+    return HeadPass({k: np.concatenate(v, axis=0) for k, v in parts.items()}, e)
 
 
-def _head_a_by_axis(signs: np.ndarray, pair: np.ndarray, off_raw: np.ndarray, ray_axis: np.ndarray) -> list[RayHits]:
-    """Head-A hits of each axis from boundary signs (R, 129), pair bits (R, 128) and raw offsets (R, 128, 2)."""
+@torch.no_grad()
+def occ_pass(occ, ctx_occ, prep, device, root=DATA_ROOT) -> OccPass:
+    """The occfrac network on all rays of a shape (``decode_with_trunk``, chunked as ``head_pass``): the trunk features
+    give the scores and raw offsets of ``ctx_occ``, the logits the cell fractions. No gradients."""
+    e, off, frac = [], [], []
+    with deterministic_kernels():
+        inputs = torch.as_tensor(shape_points(prep.shape_id, root), device=device)[None]
+        planes = occ.encode(inputs)
+        for start in range(0, prep.ray_axis.size, EVAL_CHUNK_RAYS):
+            sl = slice(start, start + EVAL_CHUNK_RAYS)
+            ax_t = torch.as_tensor(prep.ray_axis[sl], device=device)[None]
+            uv_t = torch.as_tensor(prep.uv[sl], device=device)[None]
+            out, feats = occ.decode_with_trunk(planes, ax_t, uv_t)
+            e_o, off_o = ctx_occ(feats[0])
+            e.append(e_o)
+            off.append(off_o.cpu().numpy())
+            frac.append(torch.sigmoid(out["logits"][0]).cpu().numpy())
+    return OccPass(torch.cat(e), np.concatenate(off), np.concatenate(frac))
+
+
+def offsets_from_fraction(signs: np.ndarray, pair: np.ndarray, frac: np.ndarray) -> np.ndarray:
+    """Offsets (R, 128, 2), cell units, from the decoded types and the cell fractions f of the occfrac network:
+    enter 1 - f; exit f; hidden wall (1 - f) / 2 and (1 + f) / 2; hidden gap f / 2 and 1 - f / 2; clipped to [0, 1].
+    Empty cells (and the second slot of a single crossing) are 0. Ordered as ``decode_head_a`` reads them."""
+    f = np.clip(np.asarray(frac, dtype=np.float64), 0.0, 1.0)
+    sl = np.asarray(signs)[:, :-1].astype(bool)
+    sr = np.asarray(signs)[:, 1:].astype(bool)
+    pr = np.asarray(pair, dtype=bool)
+    enter = ~sl & sr
+    leave = sl & ~sr
+    same = sl == sr
+    wall = same & pr & ~sl
+    gap = same & pr & sl
+    first = np.zeros(f.shape)
+    second = np.zeros(f.shape)
+    first[enter] = (1.0 - f)[enter]
+    first[leave] = f[leave]
+    first[wall] = ((1.0 - f) / 2.0)[wall]
+    second[wall] = ((1.0 + f) / 2.0)[wall]
+    first[gap] = (f / 2.0)[gap]
+    second[gap] = (1.0 - f / 2.0)[gap]
+    return np.clip(np.stack([first, second], axis=-1), 0.0, 1.0)
+
+
+def _decode_axes(signs: np.ndarray, pair: np.ndarray, offsets: np.ndarray, ray_axis: np.ndarray) -> list[RayHits]:
+    """Hits of each axis from boundary signs (R, 129), pair bits (R, 128) and offsets in cell units (R, 128, 2)."""
     ray_axis = np.asarray(ray_axis)
     res = []
     for a in range(3):
@@ -178,8 +256,13 @@ def _head_a_by_axis(signs: np.ndarray, pair: np.ndarray, off_raw: np.ndarray, ra
         if rows.size == 0:
             res.append(RayHits(np.zeros(1, dtype=np.int64), np.zeros(0), np.zeros(0, dtype=bool), None))
             continue
-        res.append(decode_head_a(signs[rows], pair[rows], offsets_from_raw(off_raw[rows]), N_CELLS_A))
+        res.append(decode_head_a(signs[rows], pair[rows], offsets[rows], N_CELLS_A))
     return res
+
+
+def _head_a_by_axis(signs: np.ndarray, pair: np.ndarray, off_raw: np.ndarray, ray_axis: np.ndarray) -> list[RayHits]:
+    """Head-A hits of each axis from boundary signs (R, 129), pair bits (R, 128) and raw offsets (R, 128, 2)."""
+    return _decode_axes(signs, pair, offsets_from_raw(off_raw), ray_axis)
 
 
 def crf_decs(e: torch.Tensor, beta_pair: float, beta_switch: float, outs: dict, ray_axis: np.ndarray) -> list[RayHits]:
@@ -188,11 +271,29 @@ def crf_decs(e: torch.Tensor, beta_pair: float, beta_switch: float, outs: dict, 
     return _head_a_by_axis(signs.cpu().numpy(), pair.cpu().numpy(), outs["off_raw"], ray_axis)
 
 
-def row_decs(row: p2l.RRow, hp: HeadPass, ray_axis: np.ndarray, net_outs: dict, nets: dict) -> list[RayHits]:
-    """The decoding of one row: a CRF head (row.net is its name), the frozen head A (row.net == HEAD_NET), or another
-    network (its outputs in ``net_outs``, decoded by ``decode_by_axis`` with its target)."""
+def occ_decs(occp: OccPass, source: str, beta_pair: float, beta_switch: float, ray_axis: np.ndarray) -> list[RayHits]:
+    """Viterbi of ``ctx_occ`` and the offsets of its source: "learned" (the raw offsets of the head) or "fraction"
+    (``offsets_from_fraction`` of the frozen occfrac network)."""
+    signs, pair = viterbi_types(occp.e, float(beta_pair), float(beta_switch))
+    signs, pair = signs.cpu().numpy(), pair.cpu().numpy()
+    if source == "learned":
+        offsets = offsets_from_raw(occp.off_raw)
+    elif source == "fraction":
+        offsets = offsets_from_fraction(signs, pair, occp.frac)
+    else:
+        raise ValueError(f"offset source must be one of {OFFSET_SOURCES}, got {source!r}")
+    return _decode_axes(signs, pair, offsets, ray_axis)
+
+
+def row_decs(row: p2l.RRow, hp: HeadPass | None, ray_axis: np.ndarray, net_outs: dict, nets: dict,
+             occp: OccPass | None = None) -> list[RayHits]:
+    """The decoding of one row: a CRF head (row.net is its name), the context head on occfrac (row.net == OCC_CRF, its
+    source in the setting), the frozen head A (row.net == HEAD_NET), or another network (its outputs in ``net_outs``,
+    decoded by ``decode_by_axis`` with its target)."""
     if row.net in HEADS:
         return crf_decs(hp.e[row.net], row.setting["beta_pair"], row.setting["beta_switch"], hp.outs, ray_axis)
+    if row.net == OCC_CRF:
+        return occ_decs(occp, row.setting["source"], row.setting["beta_pair"], row.setting["beta_switch"], ray_axis)
     if is_head_a(row.net):
         return decode_by_axis("head_a", hp.outs, ray_axis, row.setting)
     return decode_by_axis(nets[row.net][1], net_outs[row.net], ray_axis, row.setting)
@@ -231,16 +332,17 @@ def score_over_shapes(ids: list[str], rows: list[p2l.RRow], models: Models, devi
     for sid in ids:
         t0 = time.perf_counter()
         prep = prepare_all(sid, root)
-        hp = head_pass(models.head_a, models.grammar, models.context, prep, device, root)
-        needed = {r.net for r in rows if r.net not in HEADS and not is_head_a(r.net)}
+        hp = head_pass(models.head_a, models.grammar, models.context, prep, device, root) if models.head_a is not None else None
+        occp = occ_pass(models.occ, models.ctx_occ, prep, device, root) if models.ctx_occ is not None else None
+        needed = {r.net for r in rows if r.net not in HEADS and r.net != OCC_CRF and not is_head_a(r.net)}
         net_outs = {name: run_decoder(models.nets[name][0], prep, device, root=root) for name in needed}
         thick = [local_thickness(prep.gt_sub[a]) for a in range(3)]
-        decs = [row_decs(r, hp, prep.ray_axis, net_outs, models.nets) for r in rows]
+        decs = [row_decs(r, hp, prep.ray_axis, net_outs, models.nets, occp) for r in rows]
         per = score_arrays(decs, prep.gt_sub, thick)
         for k in COUNT_FIELDS:
             acc[k].append(per[k])
         clear_prepared_cache()
-        del hp, net_outs, decs
+        del hp, occp, net_outs, decs
         print(f"  shape {len(acc['gt_hits'])} ({sid}): {time.perf_counter() - t0:.1f} s", flush=True)
     return {k: np.stack(v) for k, v in acc.items()}
 
@@ -288,19 +390,25 @@ def make_scorer(ids: list[str], models: Models, device, root=DATA_ROOT):
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def crf_cand(head: str, beta_pair: float, beta_switch: float, role: str) -> dict:
+def crf_cand(head: str, beta_pair: float, beta_switch: float, role: str, source: str | None = None) -> dict:
+    """A candidate of a head; ``source`` (F3c-5 only) is the offset source of ``ctx_occ`` and goes into its setting."""
     setting = {"beta_pair": float(beta_pair), "beta_switch": float(beta_switch)}
-    return {"name": f"{head} beta_pair={beta_pair:g}, beta_switch={beta_switch:g}", "head": head, "net": head,
+    label = head
+    if source is not None:
+        setting["source"] = source
+        label = f"{head} {source}"
+    return {"name": f"{label} beta_pair={beta_pair:g}, beta_switch={beta_switch:g}", "head": head, "net": head,
             "role": role, "params": dict(setting), "setting": setting, "is_current": False}
 
 
-def crf_grid(head: str) -> list[dict]:
-    return [crf_cand(head, bp, bs, "grid") for bp, bs in product(BETA_PAIR_GRID, BETA_SWITCH_GRID)]
+def crf_grid(head: str, sources: tuple = (None,)) -> list[dict]:
+    return [crf_cand(head, bp, bs, "grid", src) for src in sources
+            for bp, bs in product(BETA_PAIR_GRID, BETA_SWITCH_GRID)]
 
 
-def crf_extension(head: str, params: dict) -> list[dict]:
+def crf_extension(head: str, params: dict, sources: tuple = (None,)) -> list[dict]:
     """The one-time extension for a selection on an edge: the new candidates only (the extended axes crossed with all
-    values of the other axis). Empty if the selection is not on an edge that can be extended."""
+    values of the other axis, for every offset source). Empty if the selection is not on an edge that can be extended."""
     axes = {"beta_pair": list(BETA_PAIR_GRID), "beta_switch": list(BETA_SWITCH_GRID)}
     changed = False
     for name, direction, new in EXT_RULES:
@@ -313,13 +421,14 @@ def crf_extension(head: str, params: dict) -> list[dict]:
             changed = True
     if not changed:
         return []
-    existing = {c["name"] for c in crf_grid(head)}
+    existing = {c["name"] for c in crf_grid(head, sources)}
     out = []
-    for bp, bs in product(axes["beta_pair"], axes["beta_switch"]):
-        c = crf_cand(head, bp, bs, "ext")
-        if c["name"] not in existing:
-            out.append(c)
-            existing.add(c["name"])
+    for src in sources:
+        for bp, bs in product(axes["beta_pair"], axes["beta_switch"]):
+            c = crf_cand(head, bp, bs, "ext", src)
+            if c["name"] not in existing:
+                out.append(c)
+                existing.add(c["name"])
     return out
 
 
@@ -337,10 +446,11 @@ def select_f3c(records: list[dict], base_ord: float) -> dict | None:
     return best
 
 
-def first_pass(grid_recs: list[dict], base_ord: float, head: str) -> tuple[dict | None, list[dict]]:
+def first_pass(grid_recs: list[dict], base_ord: float, head: str,
+               sources: tuple = (None,)) -> tuple[dict | None, list[dict]]:
     """The selection on the grid and, if it lies on an edge, the extension candidates of this head."""
     sel = select_f3c(grid_recs, base_ord)
-    ext = [] if sel is None else crf_extension(head, sel["params"])
+    ext = [] if sel is None else crf_extension(head, sel["params"], sources)
     return sel, ext
 
 
@@ -356,23 +466,30 @@ def final_pass(grid_recs: list[dict], ext_recs: list[dict], base_ord: float, sel
             "records": recs}
 
 
-def select_all(base_setting: dict, run) -> dict:
-    """Both heads: the base row and the grids in one pass; the extensions (if any) in a second pass over the shapes."""
-    base = {"name": "base", "head": "base", "net": HEAD_NET, "role": "base", "params": {},
-            "setting": dict(base_setting), "is_current": True}
-    grids = {h: crf_grid(h) for h in HEADS}
-    recs = run([base] + [c for h in HEADS for c in grids[h]])
+def select_groups(base_cand: dict, groups: dict, run) -> dict:
+    """``groups``: head name -> its offset sources (``(None,)`` for the head-A heads). Each head is selected on its own
+    candidates (all sources together); the base row and the grids in one pass, the extensions (if any) in a second."""
+    grids = {h: crf_grid(h, srcs) for h, srcs in groups.items()}
+    recs = run([base_cand] + [c for h in groups for c in grids[h]])
     base_rec = recs[0]
     base_ord = base_rec["ord_recall"]
-    by_head = {h: [r for r in recs[1:] if r["head"] == h] for h in HEADS}
-    first = {h: first_pass(by_head[h], base_ord, h) for h in HEADS}
-    ext_all = [c for h in HEADS for c in first[h][1]]
+    by_head = {h: [r for r in recs[1:] if r["head"] == h] for h in groups}
+    first = {h: first_pass(by_head[h], base_ord, h, groups[h]) for h in groups}
+    ext_all = [c for h in groups for c in first[h][1]]
     ext_recs = run(ext_all) if ext_all else []
     heads = {}
-    for h in HEADS:
+    for h in groups:
         ext_h = [r for r in ext_recs if r["head"] == h]
         heads[h] = final_pass(by_head[h], ext_h, base_ord, first[h][0], first[h][1])
     return {"base": base_rec, "base_ord": base_ord, "heads": heads}
+
+
+def select_all(base_setting: dict, run) -> dict:
+    """Both heads of the head-A run: the base row (head A s0) and the grids in one pass; the extensions (if any) in a
+    second pass over the shapes."""
+    base = {"name": "base", "head": "base", "net": HEAD_NET, "role": "base", "params": {},
+            "setting": dict(base_setting), "is_current": True}
+    return select_groups(base, {h: (None,) for h in HEADS}, run)
 
 
 def choose_checkpoint(records: list[dict], head: str, exists=lambda it: True) -> tuple[int, float]:
@@ -413,8 +530,9 @@ def load_head_a(device, seed: int = 0):
 
 def load_crf(path: Path, head: str, device):
     blob = torch.load(path, map_location=device, weights_only=False)
-    mod = GrammarHead() if head == "grammar" else ContextHead()
-    mod.load_state_dict(blob[head])
+    cls, key = HEAD_MODULES[head]
+    mod = cls()
+    mod.load_state_dict(blob[key])
     mod.to(device).eval()
     return mod, blob
 
@@ -463,10 +581,12 @@ def evaluate_f3c_rule(v: dict) -> dict:
     return {"conditions": conds, "E1": bool(e1), "E2": e2}
 
 
-def c0_check(counts: dict, rows: list[p2l.RRow], ids: list[str], seed: int = 0) -> dict:
+def c0_check(counts: dict, rows: list[p2l.RRow], ids: list[str], seed: int = 0, ref_path: Path = P2L_PER_SHAPE,
+             mapping: dict | None = None) -> dict:
     """C0: the rows base, oc0 and h8 against ``results/p2l/per_shape.npz`` (ha0_sel, oc0, h8_sel), every count array,
-    shape by shape, over the shapes run. Returns the mismatching shapes per field."""
-    ref = np.load(P2L_PER_SHAPE)
+    shape by shape, over the shapes run. ``ref_path`` and ``mapping`` (report row -> reference row) override them for the
+    occfrac report (F3c-5, against ``results/f3c/per_shape.npz``). Returns the mismatching shapes per field."""
+    ref = np.load(ref_path)
     n = len(ids)
     out = {"n_shapes": n, "ok": True, "rows": []}
     ref_shapes = [str(s) for s in ref["shapes"][:n]]
@@ -477,7 +597,7 @@ def c0_check(counts: dict, rows: list[p2l.RRow], ids: list[str], seed: int = 0) 
     out["shapes_match"] = True
     names = [str(x) for x in ref["rows"]]
     idx = {r.key: i for i, r in enumerate(rows)}
-    for key, ref_name in c0_rows(seed).items():
+    for key, ref_name in (c0_rows(seed) if mapping is None else mapping).items():
         i, j = idx[key], names.index(ref_name)
         mism = {}
         for field in COUNT_FIELDS:
@@ -532,6 +652,50 @@ def _verdict(ok: bool) -> str:
     return "ok" if ok else "FAIL"
 
 
+def _descriptive_lines(doc: dict, rows: list[p2l.RRow]) -> list[str]:
+    """The descriptive tables of a report (main table, bootstrap, concentration, in-cell and across, shape check)."""
+    fm = p2l._fmt
+    L: list[str] = []
+    L += ["## Main table, all rays", ""]
+    L += p2l._table("Thin features at h/2", rows, doc["summary"], "h/2")
+    L += p2l._table("Thin features at 0.002", rows, doc["summary"], "0.002")
+    L += p2l._table("Thin features at h", rows, doc["summary"], "h")
+    L += ["## 5a. Paired bootstrap (F, difference), 95 % percentile interval", "",
+          "| comparison | point | 2.5 % | 97.5 % | NaN resamples |", "|---|---|---|---|---|"]
+    for name, b in doc["bootstrap"].items():
+        L.append(f"| {name} | {fm(b['point'])} | {fm(b['ci95'][0])} | {fm(b['ci95'][1])} | {b['n_nan']} |")
+    L += ["", "## 5b. Concentration (h/2, bin [0,1))", "",
+          "| row | share top 1 | top 2 | top 5 | top 10 | F all | F without top 5 by GT | F without top 10 by GT | "
+          "per-shape F median | per-shape F mean | shapes >= 100 GT |", "|" + "---|" * 11]
+    for r in rows:
+        cc = doc["concentration"][r.key]
+        sh = cc["share_top"]
+        L.append(f"| {r.label} | {p2l._pct(sh['1'])} | {p2l._pct(sh['2'])} | {p2l._pct(sh['5'])} | "
+                 f"{p2l._pct(sh['10'])} | {fm(cc['F_all'])} | {fm(cc['F_without_top_gt']['5'])} | "
+                 f"{fm(cc['F_without_top_gt']['10'])} | {fm(cc['per_shape_F_median'])} | "
+                 f"{fm(cc['per_shape_F_mean'])} | {cc['n_shapes_min_gt']} |")
+    L += ["", "## 5c. Recall at h/2 of thin walls and gaps, in one cell against across a cell boundary", "",
+          "| row | L/h bin | GT in one cell | recall in one cell | GT across | recall across |", "|---|---|---|---|---|---|"]
+    for r in rows:
+        for b, lab in enumerate(p2l.CROSS_LABELS):
+            cr = doc["cross"][r.key][b]
+            L.append(f"| {r.label} | {lab} | {cr['in_n']} | {fm(cr['in_recall'])} | {cr['across_n']} | "
+                     f"{fm(cr['across_recall'])} |")
+    L += ["", f"## Shape {CHECK_SHAPE} (val position {CHECK_POSITION}): thin counts at h/2 and at 0.002 and h", ""]
+    if doc["check_shape"] is None:
+        L.append("Not in the shapes run.")
+    else:
+        L += ["| row | tolerance | bin | n_gt | n_gt_recalled | n_dec | n_dec_correct | n_dec_ignored |",
+              "|---|---|---|---|---|---|---|---|"]
+        for r in rows:
+            for tn in p2l.TOL_NAMES:
+                for b in ("bin0", "bin1"):
+                    c = doc["check_shape"][r.key][tn][b]
+                    L.append(f"| {r.label} | {tn} | {'[0,1)' if b == 'bin0' else '[1,2)'} | {c['n_gt']} | "
+                             f"{c['n_gt_recalled']} | {c['n_dec']} | {c['n_dec_correct']} | {c['n_dec_ignored']} |")
+    return L
+
+
 def to_markdown_report(doc: dict, rows: list[p2l.RRow], sel: dict) -> str:
     fm = p2l._fmt
     L = ["# F3c-3 evaluation: CRF heads on val 0-199, and the rule of F3c", "",
@@ -572,47 +736,201 @@ def to_markdown_report(doc: dict, rows: list[p2l.RRow], sel: dict) -> str:
           f"{'yes' if abs(doc['summary']['gr']['h/2']['prf']['pool']['f_score'] - doc['summary']['ctx']['h/2']['prf']['pool']['f_score']) <= SIMILAR_F02 else 'no'}",
           f"- decoded/GT grammar {fm(doc['summary']['gr']['h/2']['decoded_gt'], 3)}, ordinary recall at 0.002 "
           f"{fm(doc['summary']['gr']['h/2']['ord_recall'])}", ""]
-    L += ["## Main table, all rays", ""]
-    L += p2l._table("Thin features at h/2", rows, doc["summary"], "h/2")
-    L += p2l._table("Thin features at 0.002", rows, doc["summary"], "0.002")
-    L += p2l._table("Thin features at h", rows, doc["summary"], "h")
-    L += ["## 5a. Paired bootstrap (F, difference), 95 % percentile interval", "",
-          "| comparison | point | 2.5 % | 97.5 % | NaN resamples |", "|---|---|---|---|---|"]
-    for name, b in doc["bootstrap"].items():
-        L.append(f"| {name} | {fm(b['point'])} | {fm(b['ci95'][0])} | {fm(b['ci95'][1])} | {b['n_nan']} |")
-    L += ["", "## 5b. Concentration (h/2, bin [0,1))", "",
-          "| row | share top 1 | top 2 | top 5 | top 10 | F all | F without top 5 by GT | F without top 10 by GT | "
-          "per-shape F median | per-shape F mean | shapes >= 100 GT |", "|" + "---|" * 11]
-    for r in rows:
-        cc = doc["concentration"][r.key]
-        sh = cc["share_top"]
-        L.append(f"| {r.label} | {p2l._pct(sh['1'])} | {p2l._pct(sh['2'])} | {p2l._pct(sh['5'])} | "
-                 f"{p2l._pct(sh['10'])} | {fm(cc['F_all'])} | {fm(cc['F_without_top_gt']['5'])} | "
-                 f"{fm(cc['F_without_top_gt']['10'])} | {fm(cc['per_shape_F_median'])} | "
-                 f"{fm(cc['per_shape_F_mean'])} | {cc['n_shapes_min_gt']} |")
-    L += ["", "## 5c. Recall at h/2 of thin walls and gaps, in one cell against across a cell boundary", "",
-          "| row | L/h bin | GT in one cell | recall in one cell | GT across | recall across |", "|---|---|---|---|---|---|"]
-    for r in rows:
-        for b, lab in enumerate(p2l.CROSS_LABELS):
-            cr = doc["cross"][r.key][b]
-            L.append(f"| {r.label} | {lab} | {cr['in_n']} | {fm(cr['in_recall'])} | {cr['across_n']} | "
-                     f"{fm(cr['across_recall'])} |")
-    L += ["", f"## Shape {CHECK_SHAPE} (val position {CHECK_POSITION}): thin counts at h/2 and at 0.002 and h", ""]
-    if doc["check_shape"] is None:
-        L.append("Not in the shapes run.")
-    else:
-        L += ["| row | tolerance | bin | n_gt | n_gt_recalled | n_dec | n_dec_correct | n_dec_ignored |",
-              "|---|---|---|---|---|---|---|---|"]
-        for r in rows:
-            for tn in p2l.TOL_NAMES:
-                for b in ("bin0", "bin1"):
-                    c = doc["check_shape"][r.key][tn][b]
-                    L.append(f"| {r.label} | {tn} | {'[0,1)' if b == 'bin0' else '[1,2)'} | {c['n_gt']} | "
-                             f"{c['n_gt_recalled']} | {c['n_dec']} | {c['n_dec_correct']} | {c['n_dec_ignored']} |")
+    L += _descriptive_lines(doc, rows)
     return "\n".join(L) + "\n"
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# F3c-5: the context head on the occfrac trunk. Rule D, report and command
+# ---------------------------------------------------------------------------------------------------------------------
+
+OCC_D_OWN: float = 0.02  # D = F[0,2) at h/2 of context on head A minus context on occfrac: "own contribution" from this
+OCC_RULE_LABEL: str = "context head A - context occfrac"
+
+
+def evaluate_occ_rule(d: float, ci95) -> str:
+    """The rule of F3c-5. D = F[0,2) at h/2 of context on head A minus context on occfrac; ci95 its 95 % paired-bootstrap
+    interval. "own contribution" iff D >= 0.02 and the interval is entirely above 0; "not needed" iff D < 0.02 and the
+    interval is not entirely above 0; otherwise "undecided". Values rounded to 12 digits (a border is not lost to float
+    error)."""
+    d = round(float(d), 12)
+    lo = round(float(ci95[0]), 12)
+    above = lo > 0.0
+    if d >= OCC_D_OWN and above:
+        return "own contribution"
+    if d < OCC_D_OWN and not above:
+        return "not needed"
+    return "undecided"
+
+
+def build_report_occ(counts: dict, rows: list[p2l.RRow], ids: list[str], run_seconds: float, device: str,
+                     c0: dict) -> dict:
+    """The numbers of the occfrac report: summaries of the rows, the bootstrap of context on head A minus context on
+    occfrac (F[0,1), F[1,2), F[0,2)), rule D, the ratio band and ordinary recall of context on occfrac."""
+    idx = {r.key: i for i, r in enumerate(rows)}
+    n = len(ids)
+    summ = {r.key: {tn: p2l._row_summary(counts["thin"], counts["gt_hits"], counts["dec_hits"], counts["n_ord"],
+                                         counts["ord_rec"], idx[r.key], t_i)
+                    for t_i, tn in enumerate(p2l.TOL_NAMES)} for r in rows}
+    W = p2l.boot_weights(n, p2l.BOOT_B, p2l.BOOT_SEED)
+
+    def X(key: str, bins: tuple) -> np.ndarray:
+        return counts["thin"][:, idx[key], p2l.I_HALF][:, list(bins), :].sum(axis=1)
+
+    boot = {}
+    for bins, bl in (((0,), "[0,1)"), ((1,), "[1,2)"), ((0, 1), "[0,2)")):
+        boot[f"F{bl} {OCC_RULE_LABEL}"] = p2l.paired_boot(W, X("ctx", bins), X("ctxo", bins), "diff")
+    ci = boot[f"F[0,2) {OCC_RULE_LABEL}"]
+    d = summ["ctx"]["h/2"]["prf"]["pool"]["f_score"] - summ["ctxo"]["h/2"]["prf"]["pool"]["f_score"]
+    ratio = summ["ctxo"]["h/2"]["decoded_gt"]
+    rule = {"D": d, "ci95": ci["ci95"], "ci_entirely_above_0": bool(ci["ci95"][0] > 0),
+            "verdict": evaluate_occ_rule(d, ci["ci95"]), "ratio_ctxo": ratio,
+            "ratio_in_band": bool(RATIO_BAND[0] <= ratio <= RATIO_BAND[1]),
+            "ord_ctxo": summ["ctxo"]["h/2"]["ord_recall"], "ord_occ": summ["oc0"]["h/2"]["ord_recall"]}
+    rule["ord_diff"] = rule["ord_ctxo"] - rule["ord_occ"]
+    conc = {r.key: p2l.concentration(counts["thin"], idx[r.key]) for r in rows}
+    cross = {r.key: p2l._cross_entry(counts["cross"][:, idx[r.key]].sum(axis=0)) for r in rows}
+    check = None
+    if n > CHECK_POSITION and ids[CHECK_POSITION] == CHECK_SHAPE:
+        check = {r.key: {tn: {b: {k: int(v) for k, v in zip(p2l.COUNT_KEYS, counts["thin"][CHECK_POSITION, idx[r.key], t_i, bi])}
+                              for b, bi in (("bin0", 0), ("bin1", 1))}
+                         for t_i, tn in enumerate(p2l.TOL_NAMES)} for r in rows}
+    return {"summary": summ, "rule": rule, "bootstrap": boot, "concentration": conc, "cross": cross, "c0": c0,
+            "check_shape": check, "run_seconds": run_seconds, "device": device, "n_shapes": n,
+            "shapes_ok": ids[CHECK_POSITION] == CHECK_SHAPE if n > CHECK_POSITION else None}
+
+
+def to_markdown_occ_report(doc: dict, rows: list[p2l.RRow], sel_occ: dict, sel_ha: dict) -> str:
+    fm = p2l._fmt
+    rule = doc["rule"]
+    c0 = doc["c0"]
+    L = ["# F3c-5 evaluation: the context head on the occfrac trunk, and the rule of F3c-5", "",
+         f"Shapes {doc['n_shapes']} (val positions {EVAL_START}-{EVAL_STOP - 1}); all 3 x 128^2 rays per shape. Frozen "
+         f"occfrac s0 and head A s0, both at iteration {p2l.ITER}. Device {doc['device']}. Code HEAD {p2l._git_head()}. "
+         f"Run time {doc['run_seconds']:.0f} s. Bootstrap: {p2l.BOOT_B} paired resamples, seed {p2l.BOOT_SEED}.", "",
+         "## Rows", "",
+         f"- base: head A s0, {json.dumps(sel_ha['base']['setting'])} (selected.json of F3c)",
+         f"- context on head A: iteration {sel_ha['context']['iteration']}, beta_pair {sel_ha['context']['beta_pair']:g}, "
+         f"beta_switch {sel_ha['context']['beta_switch']:g}, `{sel_ha['context']['checkpoint']}` (selected.json of F3c)",
+         f"- context on occfrac: iteration {sel_occ['context']['iteration']} (tune NLL "
+         f"{fm(sel_occ['context']['tune_nll'])}), offset source {sel_occ['context']['offset_source']}, beta_pair "
+         f"{sel_occ['context']['beta_pair']:g}, beta_switch {sel_occ['context']['beta_switch']:g}"
+         f"{' (default, nothing qualified)' if sel_occ['context']['kept_default'] else ''}, "
+         f"`{sel_occ['context']['checkpoint']}`",
+         "- occfrac s0 binarize: the reference of the ordinary recall", "",
+         "## C0: the occfrac, base, context on head A and hits_8 rows against results/f3c/per_shape.npz", "",
+         f"Status: {'PASS' if c0['ok'] else 'FAIL'}. Shapes compared: {c0['n_shapes']}, shape ids equal: "
+         f"{c0.get('shapes_match')}. Mismatching shapes per field (empty = exact):", "",
+         "| row | reference row | " + " | ".join(COUNT_FIELDS) + " |", "|" + "---|" * (2 + len(COUNT_FIELDS))]
+    for rr in c0["rows"]:
+        L.append(f"| {rr['key']} | {rr['ref']} | " + " | ".join(
+            (str(len(rr['mismatch'][f])) if rr["mismatch"][f] else "0") for f in COUNT_FIELDS) + " |")
+    L += ["", "## Rule F3c-5", "",
+          f"D = {OCC_RULE_LABEL} at h/2 = {fm(rule['D'])} (own contribution: D >= {OCC_D_OWN} and the interval entirely "
+          f"above 0; not needed: D < {OCC_D_OWN} and the interval not entirely above 0).", "",
+          f"95 % paired bootstrap interval of D: [{fm(rule['ci95'][0])}, {fm(rule['ci95'][1])}]; entirely above 0: "
+          f"{'yes' if rule['ci_entirely_above_0'] else 'no'}.",
+          "", f"**Verdict: {rule['verdict']}**", "",
+          f"Context on occfrac: decoded/GT {fm(rule['ratio_ctxo'], 3)}, in the band [{RATIO_BAND[0]}, {RATIO_BAND[1]}]: "
+          f"{'yes' if rule['ratio_in_band'] else 'no'}. Ordinary recall at h/2: "
+          f"{fm(rule['ord_ctxo'])} against occfrac binarize {fm(rule['ord_occ'])} (difference {fm(rule['ord_diff'])}).", ""]
+    L += ["## Paired bootstrap of context head A minus context occfrac (F, difference), 95 % interval", "",
+          "| comparison | point | 2.5 % | 97.5 % | NaN resamples |", "|---|---|---|---|---|"]
+    for name, b in doc["bootstrap"].items():
+        L.append(f"| {name} | {fm(b['point'])} | {fm(b['ci95'][0])} | {fm(b['ci95'][1])} | {b['n_nan']} |")
+    L += ["", "## Descriptive tables", ""]
+    L += _descriptive_lines(doc, rows)
+    return "\n".join(L) + "\n"
+
+
+def cmd_report_occ(args) -> int:
+    """``report --frozen occfrac_128``: the rows occfrac s0 binarize, context on occfrac (selected in results/f3c_occfrac),
+    base and context on head A s0 (results/f3c/selected.json), hits_8 thr 0.8, on val 0-199; C0 against
+    results/f3c/per_shape.npz; rule D. Writes results/f3c_occfrac unless --limit."""
+    t0 = time.perf_counter()
+    all_ids = shape_ids(SPLIT, DATA_ROOT)[EVAL_START:EVAL_STOP]
+    if len(all_ids) != EVAL_STOP - EVAL_START:
+        print(f"val.lst has {len(all_ids)} shapes in 0-199; 200 expected", file=sys.stderr)
+        return 2
+    ids = all_ids if args.limit is None else all_ids[: min(args.limit, len(all_ids))]
+    device = torch.device(args.device)
+    selected = Path(args.selected) if args.selected else REPORT_OCC / "selected.json"
+    head_selected = Path(args.head_selected) if args.head_selected else F3C_SELECTED
+    sel_occ = json.loads(selected.read_text(encoding="utf-8"))
+    sel_ha = json.loads(head_selected.read_text(encoding="utf-8"))
+    if sel_occ["base"]["net"] != OCC_NET:
+        print(f"{selected} was selected on {sel_occ['base']['net']}, not on {OCC_NET}", file=sys.stderr)
+        return 2
+    if sel_ha["base"]["net"] != HEAD_NET:
+        print(f"{head_selected} was selected on {sel_ha['base']['net']}, not on {HEAD_NET}", file=sys.stderr)
+        return 2
+    head_a, head_path = load_head_a(device, 0)
+    context_ha, blob_ha = load_crf(Path(sel_ha["context"]["checkpoint"]), "context", device)
+    check_frozen(head_a, blob_ha, head_path, "context (head A)")
+    nets = p2l.report_networks()
+    occ_path = nets[OCC_NET][0] / f"model_it{p2l.ITER}.pt"
+    occ, _ = load_trained(occ_path, device, FROZEN_OCC)
+    ctx_occ, blob_o = load_crf(Path(sel_occ["context"]["checkpoint"]), OCC_CRF, device)
+    check_frozen(occ, blob_o, occ_path, "context (occfrac)")
+    h8, _ = load_trained(nets["hits_8_s0"][0] / f"model_it{p2l.ITER}.pt", device, "hits_8")
+    models = Models(head_a, None, context_ha, {OCC_NET: (occ, FROZEN_OCC), "hits_8_s0": (h8, "hits_8")},
+                    occ=occ, ctx_occ=ctx_occ)
+    p2l_sel = json.loads(P2L_SELECTED.read_text(encoding="utf-8"))
+    ha = base_setting()
+    src = sel_occ["context"]["offset_source"]
+    rows = [
+        p2l.RRow("base", f"head_a s0 selected (kappa {ha['kappa']:g}, pair {ha['thr_pair']:g})", HEAD_NET, ha, "base"),
+        p2l.RRow("ctx", f"context head A (beta_pair {sel_ha['context']['beta_pair']:g}, beta_switch "
+                        f"{sel_ha['context']['beta_switch']:g})", "context",
+                 {"beta_pair": sel_ha["context"]["beta_pair"], "beta_switch": sel_ha["context"]["beta_switch"]}, "crf"),
+        p2l.RRow("ctxo", f"context on occfrac (offsets {src}, beta_pair {sel_occ['context']['beta_pair']:g}, beta_switch "
+                         f"{sel_occ['context']['beta_switch']:g})", OCC_CRF,
+                 {"source": src, "beta_pair": sel_occ["context"]["beta_pair"],
+                  "beta_switch": sel_occ["context"]["beta_switch"]}, "crf"),
+        p2l.RRow("oc0", "occfrac s0 binarize", OCC_NET, dict(p2l_sel["occfrac_128"]), "binarize"),
+        p2l.RRow("h8", f"hits_8 s0 selected thr {p2l_sel['hits_8']['thr']:g}", "hits_8_s0",
+                 dict(p2l_sel["hits_8"]), "selected"),
+    ]
+    print(f"report occfrac: {len(ids)} shapes, {len(rows)} rows, device {args.device}", flush=True)
+    if args.device != "cuda":
+        print("note: the C0 reference is a cuda run; a cpu run can differ at threshold ties", flush=True)
+    counts = score_over_shapes(ids, rows, models, device)
+    c0 = c0_check(counts, rows, ids, ref_path=F3C_PER_SHAPE, mapping=OCC_C0_ROWS)
+    print(f"C0 {'PASS' if c0['ok'] else 'FAIL'} ({len(ids)} shapes)", flush=True)
+    if not c0["ok"]:
+        bad = [(rr["key"], f, rr["mismatch"][f][:5]) for rr in c0["rows"] for f in COUNT_FIELDS if rr["mismatch"][f]]
+        print(f"C0 failed; nothing written: {bad}", file=sys.stderr)
+        return 2
+    doc = build_report_occ(counts, rows, ids, time.perf_counter() - t0, args.device, c0)
+    doc["head_seed"] = 0
+    text = to_markdown_occ_report(doc, rows, sel_occ, sel_ha)
+    print(text)
+    r = doc["rule"]
+    print(f"D = {r['D']:.4f}; 95 % interval [{r['ci95'][0]:.4f}, {r['ci95'][1]:.4f}]; verdict: {r['verdict']}; "
+          f"context on occfrac in the ratio band: {r['ratio_in_band']}; ordinary recall {r['ord_ctxo']:.4f} against "
+          f"occfrac binarize {r['ord_occ']:.4f}", flush=True)
+    if args.limit is not None:
+        return 0
+    out = REPORT_OCC
+    out.mkdir(parents=True, exist_ok=True)
+    np.savez(out / "per_shape.npz", shapes=np.asarray(ids), rows=np.asarray([r_.key for r_ in rows]),
+             tols=np.asarray(p2l.TOL_NAMES), thin_keys=np.asarray(p2l.COUNT_KEYS), bins=np.asarray(p2l.BIN_LABELS),
+             thin=counts["thin"], gt_hits=counts["gt_hits"], dec_hits=counts["dec_hits"], n_ord=counts["n_ord"],
+             ord_rec=counts["ord_rec"], m_small=counts["m_small"], m_rec=counts["m_rec"], cross=counts["cross"],
+             cross_labels=np.asarray(p2l.CROSS_LABELS))
+    doc_json = {k: v for k, v in doc.items()}
+    doc_json.update({"selected_occ": sel_occ, "selected_head_a": sel_ha, "code_head": p2l._git_head(),
+                     "rows": [dict(key=r_.key, label=r_.label, net=r_.net, setting=r_.setting, role=r_.role) for r_ in rows],
+                     "occ_checkpoint": occ_path.as_posix(), "head_a_checkpoint": head_path.as_posix()})
+    (out / "report.json").write_text(json.dumps(doc_json, indent=1, default=float), encoding="utf-8")
+    (out / "report.md").write_text(text, encoding="utf-8")
+    print(f"written to {out}; run {doc['run_seconds']:.0f} s")
+    return 0
+
+
 def cmd_report(args) -> int:
+    if getattr(args, "frozen", FROZEN_HEAD_A) == FROZEN_OCC:
+        return cmd_report_occ(args)
     t0 = time.perf_counter()
     seed = int(args.head_seed)
     all_ids = shape_ids(SPLIT, DATA_ROOT)[EVAL_START:EVAL_STOP]
@@ -735,46 +1053,57 @@ def cmd_transfer(args) -> int:
 
 def to_markdown_tune(doc: dict) -> str:
     fm = p2l._fmt
-    L = ["# F3c-3 tuning: decoding betas of the CRF heads on the tuning shapes (val 200-249)", "",
+    groups = doc["groups"]
+    occ = doc["frozen"] == FROZEN_OCC
+    L = ["# F3c-3 tuning: decoding betas of the CRF heads on the tuning shapes (val 200-249)"
+         + (" (F3c-5: context on occfrac)" if occ else ""), "",
          f"Shapes {doc['n_shapes']} (val positions {TUNE_START}-{TUNE_STOP - 1}), all 3 x 128^2 rays each. Device "
          f"{doc['device']}. Code HEAD {doc['code_head']}. Run time {doc['run_seconds']:.0f} s. Run dir "
          f"`{doc['run_dir']}`.", "",
          f"Ratio band [{RATIO_BAND[0]}, {RATIO_BAND[1]}]; ordinary recall at 0.002 >= base - {BASE_ORD_SLACK} "
          f"(base {fm(doc['base']['ord_recall'])}, limit {fm(doc['base_ord'] - BASE_ORD_SLACK)}); selection by F at h/2 "
-         "pooled over [0,2). Base: head A s0 " + json.dumps(doc["base"]["setting"]) + ".", "",
+         f"pooled over [0,2). Base: {doc['base_label']} " + json.dumps(doc["base"]["setting"]) + ".", "",
          "## Checkpoints (lowest tuning NLL)", "", "| head | iteration | tuning NLL | file |", "|---|---|---|---|"]
-    for h in HEADS:
+    for h in groups:
         c = doc["checkpoints"][h]
         L.append(f"| {h} | {c['iteration']} | {fm(c['nll'])} | `{c['path']}` |")
-    L += ["", "## NLL curve on the tuning shapes (mean per ray)", "",
-          "| iteration | grammar | context |", "|---|---|---|"]
-    for r in doc["nll_curve"]:
-        L.append(f"| {r['iteration']} | {fm(r['tune_nll_grammar'])} | {fm(r['tune_nll_context'])} |")
-    for h in HEADS:
+    if occ:
+        L += ["", "## NLL curve on the tuning shapes (mean per ray; offset L1 mean over the masked slots)", "",
+              "| iteration | context NLL | offset L1 |", "|---|---|---|"]
+        for r in doc["nll_curve"]:
+            L.append(f"| {r['iteration']} | {fm(r['tune_nll_context'])} | {fm(r['tune_offset_l1'])} |")
+    else:
+        L += ["", "## NLL curve on the tuning shapes (mean per ray)", "",
+              "| iteration | grammar | context |", "|---|---|---|"]
+        for r in doc["nll_curve"]:
+            L.append(f"| {r['iteration']} | {fm(r['tune_nll_grammar'])} | {fm(r['tune_nll_context'])} |")
+    for h in groups:
         hd = doc["heads"][h]
         L += ["", f"## Selection: {h}", ""]
-        s = hd["selected"]
-        if s is None:
+        s_ = hd["selected"]
+        if s_ is None:
             L.append("Nothing qualifies: the betas are (0, 0) (default).")
         else:
-            L.append(f"Selected {s['name']}: decoded/GT {fm(s['decoded_gt'], 3)}, ordinary recall "
-                     f"{fm(s['ord_recall'])}, pooled F at h/2 {fm(s['f_pool_h2'])}. "
+            L.append(f"Selected {s_['name']}: decoded/GT {fm(s_['decoded_gt'], 3)}, ordinary recall "
+                     f"{fm(s_['ord_recall'])}, pooled F at h/2 {fm(s_['f_pool_h2'])}. "
                      f"Extended grid: {'yes, ' + ', '.join(hd['extension']) if hd['extended'] else 'no'}.")
         L += ["", "| candidate | decoded/GT | in band | ord recall 0.002 | F [0,2) h/2 | F [0,1) h/2 | F [1,2) h/2 | "
               "status |", "|---|---|---|---|---|---|---|---|"]
-        sel_name = s["name"] if s else None
+        sel_name = s_["name"] if s_ else None
         for r in hd["records"]:
-            p = r["thin_prf"]["h/2"]
+            p_ = r["thin_prf"]["h/2"]
             status = "selected" if r["name"] == sel_name else ("extension" if r["name"] in hd["extension"] else "")
             L.append(f"| {r['name']} | {fm(r['decoded_gt'], 3)} | {'yes' if r['in_band'] else 'no'} | "
-                     f"{fm(r['ord_recall'])} | {fm(r['f_pool_h2'])} | {fm(p['f_score'][0])} | {fm(p['f_score'][1])} | "
+                     f"{fm(r['ord_recall'])} | {fm(r['f_pool_h2'])} | {fm(p_['f_score'][0])} | {fm(p_['f_score'][1])} | "
                      f"{status} |")
     return "\n".join(L) + "\n"
 
 
 def cmd_tune(args) -> int:
     t0 = time.perf_counter()
-    if int(args.head_seed) != 0:
+    frozen = getattr(args, "frozen", FROZEN_HEAD_A)
+    occ = frozen == FROZEN_OCC
+    if not occ and int(args.head_seed) != 0:
         print("tune selects the betas on seed 0 only; for seed 1 use transfer", file=sys.stderr)
         return 2
     ids = shape_ids(SPLIT, DATA_ROOT)[TUNE_START:TUNE_STOP]
@@ -784,29 +1113,51 @@ def cmd_tune(args) -> int:
     if args.limit is not None:
         ids = ids[: args.limit]
     device = torch.device(args.device)
-    run_dir = Path(args.run_dir).expanduser()
+    run_dir = Path(args.run_dir).expanduser() if args.run_dir else (RUN_DIR_OCC if occ else RUN_DIR_DEFAULT)
+    out_dir = REPORT_OCC if occ else REPORT_DIR
     log = read_tune_log(run_dir)
+    groups = {OCC_CRF: OFFSET_SOURCES} if occ else {h: (None,) for h in HEADS}
     chosen = {}
-    for h in HEADS:
-        it, nll = choose_checkpoint(log, h, exists=lambda i: (run_dir / f"model_it{i}.pt").exists())
+    for h in groups:
+        it, nll = choose_checkpoint(log, HEAD_MODULES[h][1], exists=lambda i, h=h: (run_dir / f"model_it{i}.pt").exists())
         chosen[h] = {"iteration": it, "nll": nll, "path": (run_dir / f"model_it{it}.pt").as_posix()}
-    head_a, head_path = load_head_a(device)
-    grammar, blob_g = load_crf(Path(chosen["grammar"]["path"]), "grammar", device)
-    context, blob_c = load_crf(Path(chosen["context"]["path"]), "context", device)
-    check_frozen(head_a, blob_g, head_path, "grammar")
-    check_frozen(head_a, blob_c, head_path, "context")
-    for h, blob in (("grammar", blob_g), ("context", blob_c)):
-        if int(blob["iteration"]) != chosen[h]["iteration"]:
-            raise ValueError(f"{h}: the file holds iteration {blob['iteration']}, the log chose {chosen[h]['iteration']}")
     base = base_setting()
-    models = Models(head_a, grammar, context, {})
-    print(f"tune: {len(ids)} shapes, device {args.device}; checkpoints "
-          f"grammar {chosen['grammar']['iteration']}, context {chosen['context']['iteration']}", flush=True)
-    sel = select_all(base, make_scorer(ids, models, device))
+    if occ:
+        nets = p2l.report_networks()
+        occ_path = nets[OCC_NET][0] / f"model_it{p2l.ITER}.pt"
+        occ_model, _ = load_trained(occ_path, device, FROZEN_OCC)
+        ctx_occ, blob = load_crf(Path(chosen[OCC_CRF]["path"]), OCC_CRF, device)
+        check_frozen(occ_model, blob, occ_path, OCC_CRF)
+        if int(blob["iteration"]) != chosen[OCC_CRF]["iteration"]:
+            raise ValueError(f"{OCC_CRF}: the file holds iteration {blob['iteration']}, the log chose "
+                             f"{chosen[OCC_CRF]['iteration']}")
+        p2l_sel = json.loads(P2L_SELECTED.read_text(encoding="utf-8"))
+        base_setting_occ = dict(p2l_sel["occfrac_128"])
+        base_cand = {"name": "base", "head": "base", "net": OCC_NET, "role": "base", "params": {},
+                     "setting": base_setting_occ, "is_current": True}
+        models = Models(None, None, None, {OCC_NET: (occ_model, FROZEN_OCC)}, occ=occ_model, ctx_occ=ctx_occ)
+        base_label = "occfrac s0 binarize " + json.dumps(base_setting_occ)
+    else:
+        head_a, head_path = load_head_a(device)
+        grammar, blob_g = load_crf(Path(chosen["grammar"]["path"]), "grammar", device)
+        context, blob_c = load_crf(Path(chosen["context"]["path"]), "context", device)
+        check_frozen(head_a, blob_g, head_path, "grammar")
+        check_frozen(head_a, blob_c, head_path, "context")
+        for h, blob in (("grammar", blob_g), ("context", blob_c)):
+            if int(blob["iteration"]) != chosen[h]["iteration"]:
+                raise ValueError(f"{h}: the file holds iteration {blob['iteration']}, the log chose {chosen[h]['iteration']}")
+        base_cand = {"name": "base", "head": "base", "net": HEAD_NET, "role": "base", "params": {},
+                     "setting": dict(base), "is_current": True}
+        models = Models(head_a, grammar, context, {})
+        base_label = "head A s0 " + json.dumps(base)
+    print(f"tune{' (occfrac trunk)' if occ else ''}: {len(ids)} shapes, device {args.device}; checkpoints "
+          + ", ".join(f"{h} {chosen[h]['iteration']}" for h in groups), flush=True)
+    sel = select_groups(base_cand, groups, make_scorer(ids, models, device))
     doc = {"split": SPLIT, "shapes": ids, "n_shapes": len(ids), "device": args.device, "code_head": p2l._git_head(),
            "run_dir": run_dir.as_posix(), "checkpoints": chosen, "nll_curve": log, "base": sel["base"],
-           "base_ord": sel["base_ord"], "heads": sel["heads"]}
-    for h in HEADS:
+           "base_ord": sel["base_ord"], "heads": sel["heads"], "frozen": frozen, "groups": list(groups),
+           "base_label": base_label}
+    for h in groups:
         hd = sel["heads"][h]
         if hd["selected"] is None:
             print(f"{h}: nothing qualifies; betas (0, 0)", flush=True)
@@ -816,21 +1167,34 @@ def cmd_tune(args) -> int:
     if args.limit is not None:
         print(to_markdown_tune(doc))
         return 0
-    chosen_json = {"base": {"net": HEAD_NET, "setting": base}, "run_dir": run_dir.as_posix()}
-    for h in HEADS:
-        s = sel["heads"][h]["selected"]
-        kept = s is None
-        beta_pair, beta_switch = DEFAULT_BETAS if kept else (s["params"]["beta_pair"], s["params"]["beta_switch"])
-        chosen_json[h] = {"checkpoint": chosen[h]["path"], "iteration": chosen[h]["iteration"],
-                          "tune_nll": chosen[h]["nll"], "beta_pair": beta_pair, "beta_switch": beta_switch,
-                          "name": "default (0, 0)" if kept else s["name"], "kept_default": kept,
-                          "extended": sel["heads"][h]["extended"]}
+    if occ:
+        chosen_json = {"base": {"net": OCC_NET, "setting": base_setting_occ}, "run_dir": run_dir.as_posix(),
+                       "frozen": frozen}
+        s_ = sel["heads"][OCC_CRF]["selected"]
+        kept = s_ is None
+        source, beta_pair, beta_switch = (("learned",) + DEFAULT_BETAS) if kept else (
+            s_["params"]["source"], s_["params"]["beta_pair"], s_["params"]["beta_switch"])
+        chosen_json["context"] = {"checkpoint": chosen[OCC_CRF]["path"], "iteration": chosen[OCC_CRF]["iteration"],
+                                  "tune_nll": chosen[OCC_CRF]["nll"], "offset_source": source,
+                                  "beta_pair": beta_pair, "beta_switch": beta_switch,
+                                  "name": "default (0, 0), offsets learned" if kept else s_["name"],
+                                  "kept_default": kept, "extended": sel["heads"][OCC_CRF]["extended"]}
+    else:
+        chosen_json = {"base": {"net": HEAD_NET, "setting": base}, "run_dir": run_dir.as_posix()}
+        for h in HEADS:
+            s_ = sel["heads"][h]["selected"]
+            kept = s_ is None
+            beta_pair, beta_switch = DEFAULT_BETAS if kept else (s_["params"]["beta_pair"], s_["params"]["beta_switch"])
+            chosen_json[h] = {"checkpoint": chosen[h]["path"], "iteration": chosen[h]["iteration"],
+                              "tune_nll": chosen[h]["nll"], "beta_pair": beta_pair, "beta_switch": beta_switch,
+                              "name": "default (0, 0)" if kept else s_["name"], "kept_default": kept,
+                              "extended": sel["heads"][h]["extended"]}
     doc["selected"] = chosen_json
-    REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    (REPORT_DIR / "tune.json").write_text(json.dumps(doc, indent=1, default=float), encoding="utf-8")
-    (REPORT_DIR / "selected.json").write_text(json.dumps(chosen_json, indent=1), encoding="utf-8")
-    (REPORT_DIR / "tune.md").write_text(to_markdown_tune(doc), encoding="utf-8")
-    print(f"written to {REPORT_DIR}; run {doc['run_seconds']:.0f} s")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "tune.json").write_text(json.dumps(doc, indent=1, default=float), encoding="utf-8")
+    (out_dir / "selected.json").write_text(json.dumps(chosen_json, indent=1), encoding="utf-8")
+    (out_dir / "tune.md").write_text(to_markdown_tune(doc), encoding="utf-8")
+    print(f"written to {out_dir}; run {doc['run_seconds']:.0f} s")
     return 0
 
 
@@ -840,8 +1204,12 @@ def main(argv: list[str] | None = None) -> int:
     t = sub.add_parser("tune", help="select the betas of both heads on val 200-249")
     t.add_argument("--device", default="cuda", choices=["cpu", "cuda"])
     t.add_argument("--limit", type=int, default=None, help="the first n tuning shapes; prints, writes nothing")
-    t.add_argument("--run-dir", default=str(RUN_DIR_DEFAULT), help="the training run (tune.jsonl, model_it*.pt)")
+    t.add_argument("--run-dir", default=None,
+                   help="the training run (tune.jsonl, model_it*.pt); default f3c_head_a_s0, or f3c_occfrac_s0 with "
+                        "--frozen occfrac_128")
     t.add_argument("--head-seed", type=int, choices=HEAD_SEEDS, default=0)
+    t.add_argument("--frozen", default=FROZEN_HEAD_A, choices=FROZEN_CHOICES,
+                   help="the frozen network: head A (F3c, default) or occfrac_128 (F3c-5, context with offsets)")
     t.set_defaults(func=cmd_tune)
     x = sub.add_parser("transfer", help="seed 1: the checkpoints of this run, the betas of the seed-0 selection")
     x.add_argument("--device", default="cuda", choices=["cpu", "cuda"])
@@ -856,6 +1224,10 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--selected", default=None,
                    help="the selected.json of tune (seed 0) or of transfer (seed 1); default out_dir of the seed")
     r.add_argument("--head-seed", type=int, choices=HEAD_SEEDS, default=0)
+    r.add_argument("--frozen", default=FROZEN_HEAD_A, choices=FROZEN_CHOICES,
+                   help="the frozen network: head A (F3c, default) or occfrac_128 (F3c-5 report, val 0-199)")
+    r.add_argument("--head-selected", default=None,
+                   help="with --frozen occfrac_128: the head-A selected.json of F3c (default results/f3c/selected.json)")
     r.set_defaults(func=cmd_report)
     args = p.parse_args(argv)
     return args.func(args)
