@@ -1,0 +1,30 @@
+{
+ "base": {
+  "net": "head_a_s0",
+  "setting": {
+   "kappa": 0.25,
+   "thr_pair": 0.25
+  }
+ },
+ "run_dir": "/home/wish/PhD/data/csgbox/h5_runs/f3c_head_a_s0",
+ "grammar": {
+  "checkpoint": "/home/wish/PhD/data/csgbox/h5_runs/f3c_head_a_s0/model_it12000.pt",
+  "iteration": 12000,
+  "tune_nll": 3.7752479028701784,
+  "beta_pair": 0.0,
+  "beta_switch": 0.0,
+  "name": "default (0, 0)",
+  "kept_default": true,
+  "extended": false
+ },
+ "context": {
+  "checkpoint": "/home/wish/PhD/data/csgbox/h5_runs/f3c_head_a_s0/model_it20000.pt",
+  "iteration": 20000,
+  "tune_nll": 3.2607877826690674,
+  "beta_pair": 2.0,
+  "beta_switch": 0.5,
+  "name": "context beta_pair=2, beta_switch=0.5",
+  "kept_default": false,
+  "extended": true
+ }
+}
