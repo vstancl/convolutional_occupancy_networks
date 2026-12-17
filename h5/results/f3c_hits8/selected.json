@@ -1,0 +1,22 @@
+{
+ "base": {
+  "net": "hits_8_s0",
+  "setting": {
+   "thr": 0.8
+  }
+ },
+ "run_dir": "/home/wish/PhD/data/csgbox/h5_runs/f3c_hits8_s0",
+ "frozen": "hits_8",
+ "context": {
+  "checkpoint": "/home/wish/PhD/data/csgbox/h5_runs/f3c_hits8_s0/model_it20000.pt",
+  "iteration": 20000,
+  "tune_nll": 3.771121654510498,
+  "offset_source": "learned",
+  "beta_pair": 1.5,
+  "beta_switch": 0.5,
+  "name": "ctx_h8 learned beta_pair=1.5, beta_switch=0.5",
+  "kept_default": false,
+  "extended": false,
+  "case": "criterion"
+ }
+}
