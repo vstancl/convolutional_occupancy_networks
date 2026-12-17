@@ -336,14 +336,18 @@ class H5RayModel(nn.Module):
         """Head outputs and the trunk features ``(B, R, hidden, 64)`` of the same rays, from one trunk pass (F3c-1).
 
         For head-A models the outputs are those of ``decode``; for the dense targets (``{"logits": ...}``, as ``decode``)
-        too (F3c-5, the trunk of occfrac_128). ``decode`` itself is unchanged.
+        too (F3c-5, the trunk of occfrac_128); for the hits targets (``{"s_pred", "mask_logits"}``, as ``decode``) too
+        (F3c-6, the trunk of hits_8). ``decode`` itself is unchanged. The plane targets have no trunk and are refused.
         """
-        if self.kind not in ("head_a", "dense"):
-            raise ValueError(f"decode_with_trunk is for head-A and dense models, got target {self.target!r}")
+        if self.kind not in ("head_a", "dense", "hits"):
+            raise ValueError(f"decode_with_trunk is for head-A, dense and hits models, got target {self.target!r}")
         pts = ray_sample_points(ray_axis, ray_origin_uv).to(ray_origin_uv.device)
         feats = self.trunk(pts, planes)
         if self.kind == "head_a":
             return self.head(feats), feats
+        if self.kind == "hits":
+            s, mask = self.head(feats)
+            return {"s_pred": s, "mask_logits": mask}, feats
         return {"logits": self.head(feats)}, feats
 
 

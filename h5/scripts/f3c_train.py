@@ -7,9 +7,9 @@ is taken at the start and at the end, and the run fails if it changed. Trained: 
 both on the same batches (data, ray sampling, batch and target as in ``train.py`` with target ``head_a``). Their
 parameters are separate; the loss is the sum of the two mean NLLs per ray.
 
-``frozen_target: occfrac_128`` (F3c-5): the frozen network is the occfrac_128 checkpoint, and only ``ContextOffsetHead``
-is trained, on its trunk features; its loss is the mean NLL per ray plus the L1 offset term of ``head_a_loss`` (weight
-1). The batches and the targets are the head-A ones in both cases. Its tune.jsonl has ``tune_nll_context`` and
+``frozen_target: occfrac_128`` (F3c-5) or ``hits_8`` (F3c-6): the frozen network is that checkpoint, and only
+``ContextOffsetHead`` is trained, on its trunk features; its loss is the mean NLL per ray plus the L1 offset term of
+``head_a_loss`` (weight 1). The batches and the targets are the head-A ones in all cases. Its tune.jsonl has ``tune_nll_context`` and
 ``tune_offset_l1`` (the mean over the masked offset slots of the tuning rays).
 
 Files in out_dir:
@@ -61,7 +61,7 @@ DEFAULTS: dict = {
     "train_split": "train", "train_first": 0, "train_count": None, "val_split": "val", "frozen_target": "head_a",
 }
 REQUIRED_TARGET: str = "head_a"  # the batch target (targets of the training shapes)
-FROZEN_TARGETS: tuple[str, ...] = ("head_a", "occfrac_128")  # the frozen network: head A (default) or occfrac_128 (F3c-5)
+FROZEN_TARGETS: tuple[str, ...] = ("head_a", "occfrac_128", "hits_8")  # head A (default), occfrac_128 (F3c-5), hits_8 (F3c-6)
 # Training shapes must avoid val positions 0 .. 249 (evaluation 0-199, tuning 200-249) and every test split.
 RESERVED_VAL_POSITIONS: int = 250
 TEST_SPLITS: tuple[str, ...] = ("test", "test_aligned")

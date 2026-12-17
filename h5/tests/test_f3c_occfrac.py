@@ -188,9 +188,10 @@ def test_decode_with_trunk_dense_equals_decode():
     assert torch.equal(out_a["logits"], out_b["logits"])
 
 
-def test_decode_with_trunk_still_refuses_hits_targets():
-    model = H5RayModel("hits_8", {"plane_resolution": 128}).eval()
-    with pytest.raises(ValueError, match="head-A and dense"):
+def test_decode_with_trunk_still_refuses_plane_targets():
+    # F3c-6 allows the hits targets with a trunk (test_f3c_hits8.py); the plane targets have no trunk
+    model = H5RayModel("hits_8_plane", {"plane_resolution": 128}).eval()
+    with pytest.raises(ValueError, match="head-A, dense and hits"):
         model.decode_with_trunk({}, torch.zeros(1, 1, dtype=torch.int64), torch.zeros(1, 1, 2))
 
 
