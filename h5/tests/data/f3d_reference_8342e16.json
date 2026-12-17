@@ -1,0 +1,35 @@
+{
+ "head_a": {
+  "loss": {
+   "L_off": 0.24352096021175385,
+   "L_pair": 503.5545349121094,
+   "L_sign": 0.7189159989356995,
+   "pair_pos_frac": 0.00024820055114105344,
+   "pair_pred_frac": 0.5088111162185669,
+   "pair_recall": 0.5,
+   "total": 16.069072723388672
+  },
+  "outputs_sha256": "3ada518a04b279c5336692094c88e4ec7cb0e24f1f7d012c604f842ad65ee5f5",
+  "state_sha256": "f6332cf4f6fcaba30d19c88307f6fd53135783f36a3ad5e4d2afba29ac58d187"
+ },
+ "hits_8": {
+  "loss": {
+   "L_mask": 0.8097326159477234,
+   "L_t": 24.28424072265625,
+   "total": 25.09397315979004
+  },
+  "outputs_sha256": "14a645af1aa9c30e830e8bbd61d524384dc994df108b78b9b9e79c5bd9a34f4d",
+  "state_sha256": "7f5c8373b8f74db74f847b2cd85f5d68c3d174aba9a8916d319e176d19385e7d"
+ },
+ "occfrac_128": {
+  "loss": {
+   "entropy_floor": 0.26763033866882324,
+   "excess": 0.44938015937805176,
+   "informative": 0.7011392712593079,
+   "other": 0.7328816652297974,
+   "total": 0.717010498046875
+  },
+  "outputs_sha256": "8e77286b3298b743989a845df72e9c7da0454cd4ff0ab9d4adb8dbbfba83a2ff",
+  "state_sha256": "0918148af7d7933750279044198732686a8e037915c7e9cd18d796d1aca92981"
+ }
+}

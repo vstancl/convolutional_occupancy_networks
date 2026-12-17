@@ -21,6 +21,7 @@ from csgbox.constants import GATE_TSDF_TAU_CELLS  # noqa: E402
 from csgbox.grid import cell_size  # noqa: E402
 
 from head_a import offsets_from_raw  # noqa: E402
+from ray_crf import crf_nll, viterbi_types  # noqa: E402
 
 # Upper bound on every per-slot positive weight of the mask BCE. Rare slots (deep intervals) have
 # weights of about 12 to 31 at K = 4; the cap keeps a single slot from dominating the mask loss.
@@ -177,3 +178,37 @@ def head_a_loss(out: dict, tgt: dict, w_pair: float = W_PAIR_A) -> dict[str, tor
 
     total = W_SIGN_A * l_sign + w_pair * l_pair + W_OFF_A * l_off
     return {"total": total, "L_sign": l_sign, "L_pair": l_pair, "L_off": l_off}
+
+
+# F3d-1: the one-stage ray CRF target (crf_128). The encoder, the ray trunk and ContextOffsetHead are trained together on
+# the head-A targets of a batch. L_nll is the CRF negative log-likelihood summed over all rays of the batch, divided by
+# the number of kept crossings of the batch (offset_mask: one True slot per crossing, as head A's L_off). L_off is the
+# offset term of head_a_loss (L1 of offsets_from_raw against the targets, mean over offset_mask). Weights 1.
+CRF_NLL_NORM_MIN: float = 1.0  # the normaliser is max(number of kept crossings, 1)
+
+
+def crf_one_stage_loss(out: dict, tgt: dict, diagnostics: bool = True) -> dict[str, torch.Tensor]:
+    """Loss of ``crf_128``: ``out`` holds ``scores`` (..., 128, 6) and ``off_raw`` (..., 128, 2); ``tgt`` the head-A targets
+    of the batch (``signs`` (..., 129), ``pair`` (..., 128), ``offsets`` and ``offset_mask`` (..., 128, 2)).
+
+    Returns ``{"total", "L_nll", "L_off"}``. With ``diagnostics`` (no gradient) also ``nll_per_ray`` (mean NLL over all
+    rays, as the F3c logs) and ``pair_recall``: the share of the pair positives that ``viterbi_types`` with zero betas
+    marks as pair (0 without positives). Diagnostics are not loss terms.
+    """
+    e = out["scores"].float()
+    nll = crf_nll(e, tgt["signs"], tgt["pair"])  # (..., ) per ray
+    n_kept = tgt["offset_mask"].sum().to(nll.dtype).clamp_min(CRF_NLL_NORM_MIN)
+    l_nll = nll.sum() / n_kept
+    off = offsets_from_raw(out["off_raw"].float())
+    l1 = (off - tgt["offsets"].float()).abs()
+    l_off = _masked_mean(l1, tgt["offset_mask"].to(l1.dtype))
+    parts = {"total": l_nll + l_off, "L_nll": l_nll, "L_off": l_off}
+    if diagnostics:
+        with torch.no_grad():
+            _signs0, pair0 = viterbi_types(e.detach(), 0.0, 0.0)
+            pos = tgt["pair"].bool()
+            n_pos = pos.sum()
+            hit = (pair0 & pos).sum()
+            parts["nll_per_ray"] = nll.detach().mean()
+            parts["pair_recall"] = (hit.float() / n_pos.float()) if int(n_pos) > 0 else nll.new_zeros(())
+    return parts

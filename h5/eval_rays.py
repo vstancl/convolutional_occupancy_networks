@@ -58,9 +58,10 @@ from csgbox.tree import from_json  # noqa: E402
 
 from data import DATA_ROOT, N_AXIS, POINTCLOUD_FILE, fixed_val_rays, ray_fields, shape_ids  # noqa: E402
 from eval_points import ray_geometry, ray_protocol, network_prob_fn  # noqa: E402
-from head_a import N_CELLS_A, decode_head_a_pred  # noqa: E402
+from head_a import N_CELLS_A, decode_head_a, decode_head_a_pred, offsets_from_raw  # noqa: E402
 from models import POINT_TARGET_NAMES  # noqa: E402
 from rays import subset_rays  # noqa: E402
+from ray_crf import viterbi_types  # noqa: E402  (F3d-1: the one-stage ray CRF decoder)
 from slots import decode_slots  # noqa: E402
 from to_hits import decode_binary_array  # noqa: E402
 
@@ -102,6 +103,19 @@ def _empty(n_rays: int = 0) -> RayHits:
     return RayHits(np.zeros(n_rays + 1, dtype=np.int64), np.zeros(0), np.zeros(0, dtype=bool), None)
 
 
+CRF_TARGET: str = "crf_128"  # F3d-1: the one-stage ray CRF (train.CRF_TARGET)
+CRF_GRID: tuple[tuple[float, float], ...] = ((0.0, 0.0), (1.0, 0.5), (2.0, 0.5))  # (beta_pair, beta_switch) of validation
+
+
+def decode_crf_one_stage(scores: np.ndarray, off_raw: np.ndarray, beta_pair: float, beta_switch: float) -> RayHits:
+    """Hits of crf_128 for R rays: ``viterbi_types`` on the scores (R, 128, 6) with the two betas, then ``decode_head_a``
+    with the offsets of ``offsets_from_raw`` (float64). Same decoder as the F3c context head."""
+    e = torch.as_tensor(np.asarray(scores, dtype=np.float32))
+    signs, pair = viterbi_types(e, float(beta_pair), float(beta_switch))
+    offsets = offsets_from_raw(np.asarray(off_raw, dtype=np.float64))
+    return decode_head_a(signs.numpy(), pair.numpy(), offsets, N_CELLS_A)
+
+
 def _decode_axis(target: str, out: dict, setting: dict) -> RayHits:
     """Decoder rule of one target for the rows of one axis under one decoding setting.
 
@@ -110,6 +124,8 @@ def _decode_axis(target: str, out: dict, setting: dict) -> RayHits:
     ``kappa`` (F2-2l) selects the ray decoders of ``ray_decode``: head A with ``thr_pair``, occfrac with
     ``occ_mode`` "binarize".
     """
+    if target == CRF_TARGET:
+        return decode_crf_one_stage(out["scores"], out["off_raw"], setting["beta_pair"], setting["beta_switch"])
     thr = float(setting.get("thr", EVAL_THR))
     occ_snap = setting.get("occ_snap")
     if "kappa" in setting:
@@ -694,6 +710,8 @@ def _diag_markdown(summary: dict, deltas) -> list[str]:
 def setting_name(st: dict) -> str:
     if "iso" in st:
         return f"iso={st['iso']:g}"
+    if "beta_pair" in st:  # F3d-1: the two betas of the CRF decoder
+        return f"beta_pair={st['beta_pair']:g}, beta_switch={st['beta_switch']:g}"
     if "kappa" in st:  # F2-2l: the ray decoders
         if "thr_pair" in st:
             return f"kappa={st['kappa']:g}, pair={st['thr_pair']:g}"
@@ -721,6 +739,8 @@ def decoding_grid(target: str) -> list[dict]:
         return [{"occ_snap": s} for s in OCC_SNAP_GRID] + [{"occ_mode": "binarize"}]  # K1-1b: binarize last
     if target == "tsdf_128":
         return [{}]
+    if target == CRF_TARGET:  # F3d-1: betas (0, 0), (1, 0.5), (2, 0.5)
+        return [{"beta_pair": bp, "beta_switch": bs} for bp, bs in CRF_GRID]
     if target in POINT_TARGET_NAMES:
         return [{"iso": x} for x in POINT_ISO_GRID]
     raise ValueError(f"unknown target {target!r}")

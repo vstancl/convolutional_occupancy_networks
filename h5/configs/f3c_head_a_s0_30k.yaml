@@ -1,0 +1,23 @@
+# F3c-1: linear-chain CRF heads (GrammarHead, ContextHead) on the frozen head-A network, seed 0 (h5/scripts/f3c_train.py).
+# The head-A checkpoint is read only; its encoder, trunk and head do not change (checked at the end of the run).
+target: head_a
+checkpoint: ~/PhD/data/csgbox/h5_runs/head_a_p128_wpair003/model_it30000.pt
+out_dir: ~/PhD/data/csgbox/h5_runs/f3c_head_a_s0_30k
+seed: 0
+batch_size: 32        # shapes per iteration, as head-A training
+n_rays: 512           # rays per shape
+n_points: 10000       # encoder points per shape
+noise: 0.001
+num_workers: 4
+lr: 0.001
+lr_steps: [[15000, 0.0001]]   # from iteration 15000 the learning rate is 1e-4
+train_split: val      # F3c-2: the shapes the frozen network has not seen: val positions 250 .. 999
+train_first: 250
+train_count: 750
+max_it: 20000
+log_every: 50         # training NLLs (batch) in log.jsonl
+eval_every: 2000      # NLLs on the tuning shapes in tune.jsonl (and at max_it)
+save_every: 2000      # model_it{N}.pt and model_last.pt
+tune_first: 200       # tuning shapes: val positions 200 .. 249, their fixed 4096 rays (val 0 .. 199 never read)
+tune_count: 50
+tune_rays: 4096

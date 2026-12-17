@@ -50,12 +50,14 @@ from data import (  # noqa: E402
     build_point_item, build_rayint_item, shape_ids,
 )
 from eval_rays import RATIO_BAND, decoding_grid, dec_gt_ratio, grid_summaries, prepare_all, prepare_fixed  # noqa: E402
-from losses import POS_WEIGHT_K2, W_PAIR_A, dense_loss, head_a_loss, hits_loss  # noqa: E402
+from losses import POS_WEIGHT_K2, W_PAIR_A, crf_one_stage_loss, dense_loss, head_a_loss, hits_loss  # noqa: E402
 from models import POINT_TARGET_NAMES, build_model  # noqa: E402
 
 CONFIG_DIR: Path = H5_DIR / "configs"
 ALL_TARGETS: tuple[str, ...] = tuple(TARGETS) + ("hits_8_plane",) + tuple(POINT_TARGETS) + tuple(RAYINT_TARGETS)
 ALL_TARGETS = ALL_TARGETS + tuple(MIX_TARGETS)  # H5-K2'-1: the mixture samplers
+CRF_TARGET: str = "crf_128"  # F3d-1: one-stage ray CRF; its batches are those of head_a (the same targets)
+ALL_TARGETS = ALL_TARGETS + (CRF_TARGET,)
 HITS_TARGETS: tuple[str, ...] = ("hits_8", "hits_16", "hits_8_plane")
 SELECTION_DELTA: str = "0.002"  # the validation metric is F1 at this delta
 
@@ -138,8 +140,8 @@ class TrainSamples(Dataset):
                                      n_rays=self.n_rays)
         if self.target in POINT_TARGET_NAMES:  # point decoders: query points, the n_rays setting is not used
             return build_point_item(self.shape_of(g), rng, self.target, self.n_points, self.noise)
-        # hits_8_plane has the hits_8 targets (its head differs, not its data)
-        data_target = "hits_8" if self.target == "hits_8_plane" else self.target
+        # hits_8_plane has the hits_8 targets (its head differs, not its data); crf_128 the head-A targets (F3d-1)
+        data_target = {"hits_8_plane": "hits_8", CRF_TARGET: "head_a"}.get(self.target, self.target)
         return build_item(self.shape_of(g), rng, data_target, self.n_rays, self.n_points, self.noise)
 
 
@@ -150,13 +152,17 @@ def make_loader(cfg: dict, shapes: list[str], g_start: int, g_end: int) -> DataL
                       num_workers=int(cfg["num_workers"]))
 
 
-def compute_loss(model, batch: dict, target: str, cfg: dict) -> dict:
+def compute_loss(model, batch: dict, target: str, cfg: dict, diagnostics: bool = True) -> dict:
+    """Loss parts of one batch (``total`` is the loss). ``diagnostics`` only matters for ``crf_128``: its diagnostic
+    entries (``nll_per_ray``, ``pair_recall``) are computed when True, i.e. on logging iterations."""
     if target in POINT_TARGET_NAMES:
         # ConvONet's point loss: BCE with logits per query point, summed over points, mean over shapes
         logits = model(batch["inputs"], batch["query"])["logits"]
         bce = F.binary_cross_entropy_with_logits(logits, batch["occ"], reduction="none")
         return {"total": bce.sum(-1).mean()}
     out = model(batch["inputs"], batch["ray_axis"], batch["ray_origin_uv"])
+    if target == CRF_TARGET:
+        return crf_one_stage_loss(out, batch, diagnostics=diagnostics)
     if target == HEAD_A_TARGET:
         d = head_a_loss(out, batch, w_pair=float(cfg.get("w_pair", W_PAIR_A)))  # no key: the module default
         # diagnostic only (not a loss term): share of the pair positives among the pair_mask cells of the batch
@@ -290,7 +296,8 @@ def run(cfg: dict, resume: bool = False, device: torch.device | None = None) -> 
         lr_now = lr_at(cfg["lr"], cfg.get("lr_steps"), iteration + 1)  # from the iteration counter: resume-safe
         for group in opt.param_groups:
             group["lr"] = lr_now
-        parts = compute_loss(model, batch, target, cfg)
+        log_now = (iteration + 1) % int(cfg["log_every"]) == 0  # the diagnostics of the logged iteration only
+        parts = compute_loss(model, batch, target, cfg, diagnostics=log_now)
         opt.zero_grad(set_to_none=True)
         parts["total"].backward()
         opt.step()

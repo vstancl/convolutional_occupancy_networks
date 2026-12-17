@@ -1,0 +1,10 @@
+# F3d-1: the one-stage ray CRF target (crf_128): encoder, ray trunk and ContextOffsetHead trained together from scratch on
+# the head-A batches with the CRF loss (h5/losses.py, crf_one_stage_loss). Every other key as head_a_p128_wpair003.yaml,
+# except: max_it (default 120000; the run is started with --max-it 30000 as the head-A run's first part), val_every,
+# w_pair (not used by crf_128; the default is kept), out_dir.
+target: crf_128
+model:
+  plane_resolution: 128
+lr_steps: [[100000, 0.00001]]
+val_every: 10000
+out_dir: ~/PhD/data/csgbox/h5_runs/crf_128_p128

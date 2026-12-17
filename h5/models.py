@@ -18,6 +18,8 @@ Outputs (dict):
   Slot order as in ``h5/slots.py``: ``s`` follows the t order, ``mask_logits`` the mask order.
 - dense targets: ``logits`` (B, R, 128); cell ``2m + i`` is channel ``i`` of sample ``m``.
 - ``head_a`` (F2-2): ``sign_logits``, ``pair_logits`` (B, R, 128), ``off_raw`` (B, R, 128, 2); see ``HeadAHead``.
+- ``crf_128`` (F3d-1): ``scores`` (B, R, 128, 6) and ``off_raw`` (B, R, 128, 2), the outputs of ``ContextOffsetHead``
+  on the trunk features; decoded by the ray CRF (``ray_crf.viterbi_types``), see ``losses.crf_one_stage_loss``.
 
 The ConvONet modules are used as they are: ``LocalPoolPointnet`` for the encoder and
 ``LocalDecoder.sample_plane_feature`` for the plane sampling (with ConvONet's padding and sample
@@ -47,6 +49,8 @@ add_external_paths()
 
 from csgbox.constants import BOX_LO  # noqa: E402
 from csgbox.grid import cell_size  # noqa: E402
+
+from ray_crf import ContextOffsetHead  # noqa: E402  (F3d-1: the head of crf_128)
 
 M: int = 128  # cells per axis of the dense targets and of the hit coordinate s
 H: float = cell_size(M)  # cell size over the box, h = (BOX_HI - BOX_LO) / 128
@@ -80,6 +84,7 @@ TARGET_KIND: dict[str, tuple[str, int]] = {
     "tsdf_128": ("dense", 0),
     "binary_128": ("dense", 0),
     "head_a": ("head_a", 0),
+    "crf_128": ("crf", 0),  # F3d-1: one-stage ray CRF (encoder, trunk and ContextOffsetHead trained together)
 }
 
 # A namespace with the two attributes LocalDecoder.sample_plane_feature reads. The function is
@@ -307,6 +312,8 @@ class H5RayModel(nn.Module):
                 self.head = HitsHead(self.K, hidden=hidden)
             elif self.kind == "head_a":
                 self.head = HeadAHead(hidden=hidden)
+            elif self.kind == "crf":
+                self.head = ContextOffsetHead(c_in=hidden)  # the F3c-5 head, same initialization
             else:
                 self.head = DenseHead(hidden=hidden)
 
@@ -330,6 +337,9 @@ class H5RayModel(nn.Module):
             return {"s_pred": s, "mask_logits": mask}
         if self.kind == "head_a":
             return self.head(feats)
+        if self.kind == "crf":
+            scores, off_raw = self.head(feats)
+            return {"scores": scores, "off_raw": off_raw}
         return {"logits": self.head(feats)}
 
     def decode_with_trunk(self, planes: dict, ray_axis: torch.Tensor, ray_origin_uv: torch.Tensor) -> tuple[dict, torch.Tensor]:
