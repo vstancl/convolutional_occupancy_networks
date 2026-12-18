@@ -1,0 +1,28 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.15, pytest-9.2.0, pluggy-1.7.0 -- /home/wish/PhD/convonet/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/wish/PhD/convonet
+configfile: pyproject.toml
+collecting ... collected 18 items
+
+h5/tests/test_f3d_eval.py::test_rule_outcomes_and_borders[0.0-0.0-one stage holds] PASSED [  5%]
+h5/tests/test_f3d_eval.py::test_rule_outcomes_and_borders[-0.005--0.009-one stage holds] PASSED [ 11%]
+h5/tests/test_f3d_eval.py::test_rule_outcomes_and_borders[-0.01--0.01-one stage holds] PASSED [ 16%]
+h5/tests/test_f3d_eval.py::test_rule_outcomes_and_borders[-0.0100001-0.0-between] PASSED [ 22%]
+h5/tests/test_f3d_eval.py::test_rule_outcomes_and_borders[-0.0299--0.0299-between] PASSED [ 27%]
+h5/tests/test_f3d_eval.py::test_rule_outcomes_and_borders[-0.03-0.0-two stages stay] PASSED [ 33%]
+h5/tests/test_f3d_eval.py::test_rule_outcomes_and_borders[0.0--0.03-two stages stay] PASSED [ 38%]
+h5/tests/test_f3d_eval.py::test_rule_outcomes_and_borders[-0.04-0.02-two stages stay] PASSED [ 44%]
+h5/tests/test_f3d_eval.py::test_rule_outcomes_and_borders[0.02--0.0300001-two stages stay] PASSED [ 50%]
+h5/tests/test_f3d_eval.py::test_rule_outcomes_and_borders[-0.02--0.02-between] PASSED [ 55%]
+h5/tests/test_f3d_eval.py::test_rule_has_no_gap_and_no_overlap_on_a_grid PASSED [ 61%]
+h5/tests/test_f3d_eval.py::test_constants_match_the_spec PASSED          [ 66%]
+h5/tests/test_f3d_eval.py::test_ordinary_recall_diff_bootstrap_of_equal_networks_is_zero PASSED [ 72%]
+h5/tests/test_f3d_eval.py::test_limit_is_base_minus_slack PASSED         [ 77%]
+h5/tests/test_f3d_eval.py::test_one_limit_for_both_networks PASSED       [ 83%]
+h5/tests/test_f3d_eval.py::test_one_stage_checkpoint_must_be_iteration_30000 PASSED [ 88%]
+h5/tests/test_f3d_eval.py::test_tune_on_2_shapes_writes_nothing PASSED   [ 94%]
+h5/tests/test_f3d_eval.py::test_report_on_2_shapes_writes_nothing PASSED [100%]
+
+======================== 18 passed in 122.69s (0:02:02) ========================
+exit 0
